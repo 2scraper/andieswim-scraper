@@ -4067,9 +4067,14 @@ class _FakeSession:
         self.relaunches += 1
 
 
-def _drive_fetch(name, state, pool, tmp, goto_raises=False, key=None):
+def _drive_fetch(name, state, pool, tmp, goto_raises=False, key=None,
+                 gone=None):
     """Run one engine's real `_fetch_one_page` with the page classified as
-    `state` on every attempt. Returns (raised, solver_calls, session)."""
+    `state` on every attempt. Returns (raised, solver_calls, session).
+
+    `gone`, a driver's dead-browser exception built from the module, kills
+    the browser right after the first navigation; the outcome is then
+    returned in place of the solver count."""
     import page_flow
     mod = _load_engine_stubbed(name)
     argv = sys.argv
@@ -4102,12 +4107,16 @@ def _drive_fetch(name, state, pool, tmp, goto_raises=False, key=None):
     timeout_cls = (getattr(mod, "PWTimeout", None)
                    or getattr(mod, "TimeoutException", None) or RuntimeError)
     session = _FakeSession(goto_raises=timeout_cls if goto_raises else None)
+    if gone:
+        session.page = _GonePage(gone(mod), "", 1)
     import logging as _logging
     _logging.disable(_logging.CRITICAL)
     try:
         with redirect_stdout(io.StringIO()):
-            mod._fetch_one_page(session, args, pool, 1, LISTING_URL)
+            outcome = mod._fetch_one_page(session, args, pool, 1, LISTING_URL)
         raised = None
+        if gone:
+            return raised, outcome, session
     except Exception as e:  # noqa: BLE001 — the point is whether it raises
         raised = "%s: %s" % (type(e).__name__, e)
     finally:
@@ -4145,6 +4154,170 @@ def check_engines_retry_without_a_proxy_pool():
         check("%s: with a pool, a blocked page still rotates" % name,
               raised is None and pool.advanced >= 1 and session.relaunches >= 1,
               (raised, pool.advanced, session.relaunches))
+
+
+class _GonePage:
+    """A page whose browser dies `alive_navs` navigations in.
+
+    Navigation N succeeds and every page call after it raises what the
+    driver raises once the browser is gone, as a killed Chromium or a closed
+    Scraping Browser session does. Before that, the page serves `payload`.
+    """
+
+    def __init__(self, exc, payload, alive_navs):
+        self.exc, self.payload, self.alive_navs = exc, payload, alive_navs
+        self.navs, self.url = 0, ""
+
+    def goto(self, url, *a, **k):
+        if self.navs >= self.alive_navs:
+            raise self.exc
+        self.navs += 1
+        self.url = url
+        return None
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+
+        def call(*a, **k):
+            if self.navs >= self.alive_navs:
+                raise self.exc
+            return [] if name.startswith("query") else self.payload
+        return call
+
+
+# What each driver raises for a dead browser, measured 2026-11-27 by killing
+# a local Chromium under it. Playwright's class subclasses its Error, which
+# is what the engine catches around a navigation and an endpoint read.
+_BROWSER_GONE = {
+    "playwright_scraper": lambda mod: type(
+        "TargetClosedError", (mod.PWError,), {})(
+        "Page.wait_for_timeout: Target page, context or browser has been "
+        "closed"),
+    "puppeteer_scraper": lambda mod: type("NetworkError", (Exception,), {})(
+        "Protocol Error (Runtime.callFunctionOn): Session closed. Most "
+        "likely the page has been closed."),
+}
+
+
+def _run_until_the_browser_dies(name, tmp, alive_navs):
+    """The engine's real scrape() over two pages with the browser dying after
+    `alive_navs` navigations. Returns (exit code or raised, rows written,
+    sidecar or None)."""
+    import page_flow  # noqa: F401 — the engine's own copy is the one used
+    mod = _load_engine_stubbed(name)
+    out = os.path.join(tmp, "out")
+    argv = sys.argv
+    sys.argv = [name, "--url", LISTING_URL, "--out", out, "--pages", "2",
+                "--retry-delay", "0", "--delay", "0", "--format", "json"]
+    try:
+        args = mod.parse_args()
+    finally:
+        sys.argv = argv
+    page = _GonePage(_BROWSER_GONE[name](mod), LISTING_US, alive_navs)
+
+    class Session:
+        def __init__(self, *a, **k):
+            self.page, self.pool = page, None
+            self.bridge = types.SimpleNamespace(run=lambda x, *a, **k: x,
+                                                close=lambda: None)
+            self.browser = None
+
+        def open(self):
+            return self
+
+        def relaunch(self):
+            pass
+
+        def close(self):
+            pass
+
+    class Playwright:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *a):
+            return False
+
+    mod.sync_playwright = lambda: Playwright()
+    mod._BrowserSession = mod._Session = Session
+    mod._AsyncBridge = lambda: Session().bridge
+    mod._resolve_run_currency = lambda *a, **k: None
+    mod._resolve_collection_index = lambda *a, **k: None
+    mod.handle_captcha_if_present = lambda *a, **k: False
+    fake_time = types.ModuleType("time")
+    fake_time.__dict__.update(time.__dict__)
+    fake_time.sleep = lambda s: None
+    mod.time = fake_time
+    import logging as _logging
+    _logging.disable(_logging.CRITICAL)
+    try:
+        with redirect_stdout(io.StringIO()):
+            rc = mod.scrape(args)
+    except Exception as e:  # noqa: BLE001 — the point is whether it raises
+        rc = "raised %s: %s" % (type(e).__name__, e)
+    finally:
+        _logging.disable(_logging.NOTSET)
+    rows, meta = None, None
+    if os.path.exists(out + ".json"):
+        with open(out + ".json", encoding="utf-8") as f:
+            rows = len(json.load(f))
+    if os.path.exists(out + ".meta.json"):
+        with open(out + ".meta.json", encoding="utf-8") as f:
+            meta = json.load(f)
+    return rc, rows, meta
+
+
+def check_a_browser_that_closes_mid_run_keeps_the_rows():
+    """A dead browser is a transport failure, not a crash.
+
+    Killing Chromium 1.5 s after a navigation (2026-11-27) ended the
+    Playwright run with TargetClosedError and the pyppeteer run with
+    NetworkError, both as exit 1 with nothing written, whatever earlier
+    pages had gathered. The run now ends 6 with page 1's rows written and
+    page 2 reported failed, or 5 when the browser dies on page 1.
+    """
+    import tempfile as _tempfile
+    for name in sorted(_BROWSER_GONE):
+        # The live shape: a served page that is not the payload yet, and the
+        # browser dying during the wait for it.
+        with _tempfile.TemporaryDirectory() as tmp:
+            raised, outcome, _ = _drive_fetch(name, "unknown", None, tmp,
+                                              gone=_BROWSER_GONE[name])
+        check("%s: the browser closing during the readiness wait is a "
+              "failed load, not a crash" % name,
+              raised is None and outcome.load_failed
+              and outcome.blocked_by is None
+              and outcome.state == "browser_closed",
+              raised or vars(outcome))
+        want = len(_rows())
+        with _tempfile.TemporaryDirectory() as tmp:
+            rc, rows, meta = _run_until_the_browser_dies(name, tmp, 2)
+        equal("%s: the browser closing on page 2 exits 6" % name, rc, 6)
+        equal("%s: ...with page 1's rows written" % name, rows, want)
+        check("%s: ...and page 2 reported failed, stop_reason browser_closed"
+              % name, bool(meta) and meta.get("pages_failed") == [2]
+              and meta.get("stop_reason") == "browser_closed",
+              meta and {k: meta.get(k) for k in ("pages_failed",
+                                                 "stop_reason", "status")})
+        with _tempfile.TemporaryDirectory() as tmp:
+            rc, rows, meta = _run_until_the_browser_dies(name, tmp, 1)
+        equal("%s: the browser closing on page 1 exits 5" % name, rc, 5)
+        check("%s: ...and writes nothing" % name,
+              rows is None and meta is None, (rows, meta))
+    import page_flow
+    for text, gone in (
+            ("Page.content: Target page, context or browser has been closed",
+             True),
+            ("Protocol Error (Runtime.callFunctionOn): Session closed. Most "
+             "likely the page has been closed.", True),
+            ("Message: invalid session id", True),
+            ("Page.content: Unable to retrieve content because the page is "
+             "navigating and changing the content.", False),
+            ("Execution context was destroyed, most likely because of a "
+             "navigation", False)):
+        equal("browser_gone(%r)" % text[:40],
+              page_flow.browser_gone(RuntimeError(text)), gone)
 
 
 def check_solve_budget_covers_every_call_site():

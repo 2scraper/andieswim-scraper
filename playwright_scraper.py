@@ -655,6 +655,8 @@ def _snapshot(page, url: str) -> Optional[str]:
         try:
             return page.evaluate("() => document.body.innerText") or ""
         except (PWError, PWTimeout) as e:
+            if page_flow.browser_gone(e):
+                raise  # not an unreadable page: there is no page any more
             logger.warning("Could not read the endpoint response: %s", e)
             return None
     return _content_when_settled(page)
@@ -956,6 +958,32 @@ def _resolve_collection_index(session, args) -> None:
                     handle, collection.get("title") or "no title")
 
 def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
+    """Fetch and parse one page; a browser that closes under it is a failed load.
+
+    Playwright raises TargetClosedError from whichever page call comes next
+    once the browser is gone (a Scraping Browser session closed by the
+    remote side, a local Chromium that crashed), and over CDP nothing else
+    says so. It used to escape as a crash: exit 1, and the rows of every page
+    before it thrown away. As a failed load it takes the run's ordinary
+    transport path instead: exit 6 with those rows written, or exit 5 when
+    there are none yet.
+    """
+    try:
+        return _fetch_and_parse(session, args, pool, page_num, url)
+    except Exception as e:  # noqa: BLE001 — only a dead browser is caught
+        if not page_flow.browser_gone(e):
+            raise
+        logger.error("The browser closed while fetching page %d (%s: %s). "
+                     "Ending here: the rows gathered so far are kept and "
+                     "this page is reported as failed.", page_num,
+                     type(e).__name__,
+                     _mask_credentials(str(e)).splitlines()[0][:200]
+                     if str(e) else "")
+        return PageOutcome(page_num=page_num, url=url, load_failed=True,
+                           state="browser_closed")
+
+
+def _fetch_and_parse(session, args, pool, page_num: int, url: str) -> PageOutcome:
     """Fetch and parse one page. Retries, rotations and debug dumps live here.
 
     Returns a PageOutcome and never raises for an EXPECTED failure — a
@@ -1022,6 +1050,8 @@ def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome
                 load_failed = False
                 break
             except (PWTimeout, PWError) as e:
+                if page_flow.browser_gone(e):
+                    raise  # another attempt cannot help; see _fetch_one_page
                 # A dead or misconfigured proxy raises PWError
                 # (net::ERR_PROXY_CONNECTION_FAILED), not PWTimeout —
                 # catching only the latter lets it escape as a traceback,
@@ -1466,6 +1496,8 @@ def _fetch_pages_concurrently(args, pool, specs, concurrency: int):
                                                   page_num, url)
                         with results_lock:
                             results.append(outcome)
+                        if outcome.state == "browser_closed":
+                            break  # its queue is left for the report as unattempted
                         if outcome.ok and not outcome.products:
                             logger.info("[%s] page %d returned no rows — "
                                         "treating that as the end of the listing "
@@ -1591,7 +1623,8 @@ def scrape(args) -> int:
             outcomes.append(first)
 
             if not first.ok:
-                stop_reason = ("page_load_timeout" if first.load_failed
+                stop_reason = (("browser_closed" if first.state == "browser_closed"
+                                else "page_load_timeout") if first.load_failed
                                else f"blocked_{first.blocked_by}")
                 blocked = first.blocked_by is not None
             elif first.state == "parse_failed":
@@ -1633,7 +1666,8 @@ def scrape(args) -> int:
                     failed = [o for o in rest if not o.ok]
                     if failed:
                         worst = min(failed, key=lambda o: o.page_num)
-                        stop_reason = ("page_load_timeout" if worst.load_failed
+                        stop_reason = (("browser_closed" if worst.state == "browser_closed"
+                                        else "page_load_timeout") if worst.load_failed
                                        else f"blocked_{worst.blocked_by}")
                         blocked = any(o.blocked_by for o in rest)
                     elif exhausted:
@@ -1656,7 +1690,8 @@ def scrape(args) -> int:
                         outcome = _fetch_one_page(session, args, pool, page_num, url)
                         outcomes.append(outcome)
                         if not outcome.ok:
-                            stop_reason = ("page_load_timeout" if outcome.load_failed
+                            stop_reason = (("browser_closed" if outcome.state == "browser_closed"
+                                            else "page_load_timeout") if outcome.load_failed
                                            else f"blocked_{outcome.blocked_by}")
                             blocked = outcome.blocked_by is not None
                             break
