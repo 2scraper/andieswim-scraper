@@ -10,12 +10,21 @@ release notes say so at the top.
 
 ## [Unreleased]
 
+> **Behaviour change:** a browser that closes mid-run (a Scraping Browser
+> session ended by the remote side, a local Chromium that crashed) now ends
+> the run as exit **6** with the rows already gathered written, or exit **5**
+> before any row, instead of exit **1** with nothing written.
+
 ### Changed
 
 - CI only: the offline-checks job runs on `ubuntu-24.04` instead of `ubuntu-latest`, which moved to Ubuntu 26.04, where `actions/setup-python` has no Python 3.9 build. 3.9 stays the supported floor.
 - Docker: the image installs `libatomic1` before Playwright. Recent Playwright releases' Node driver needs it to run `playwright install` at all, and the slim base image does not ship it, so the image build failed.
 - CI only: the scheduled canary now starts at 03:27 UTC (Mondays) instead of 05:40, so canaries that share one Scraping Browser profile no longer start at the same time and lock each other out.
 - CI only: the whole canary, free and paid jobs alike, now runs weekly (Mondays 05:40 UTC) and on a manual dispatch; the daily schedule is removed.
+
+### Fixed
+
+- **A browser that closes mid-run no longer crashes the run or throws away its rows** (Playwright and pyppeteer). With a local Chromium killed 1.5 s after a navigation, Playwright's `TargetClosedError` and pyppeteer's `NetworkError` ("Session closed") escaped from the readiness wait as a traceback. The page now ends as a failed load with `stop_reason: browser_closed`, and the run takes its ordinary partial path. An endpoint read on a dead browser is no longer taken for an empty answer either: offline, a browser dying on page 2 used to end the run `complete` with exit 0. A page that is only navigating is still retried as before. The Selenium engine already ended such a run as exit 5 and is unchanged.
 
 ## [0.2.0] — 2026-10-15
 

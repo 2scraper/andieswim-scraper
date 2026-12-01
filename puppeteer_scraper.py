@@ -521,6 +521,20 @@ class _Session:
 # ---------------------------------------------------------------------------
 # Only "how to ask this driver" lives here; every decision about what to do
 # with the answer is in page_flow.py so all three engines make it the same way.
+def _browser_lost(session, exc) -> bool:
+    """Whether `exc` came from a browser that is gone, not a busy page.
+
+    page_flow.browser_gone reads the exception; pyppeteer also says so on
+    its connection, which is the only sign when a read was cut off by the
+    bridge's timeout rather than answered (measured 2026-11-27: with the
+    browser killed between calls, page.content() never settled).
+    """
+    if page_flow.browser_gone(exc):
+        return True
+    connection = getattr(getattr(session, "browser", None), "_connection", None)
+    return getattr(connection, "_connected", True) is False
+
+
 def _driver(session):
     bridge, page = session.bridge, session.page
 
@@ -534,6 +548,8 @@ def _driver(session):
         try:
             return bridge.run(page.content())
         except Exception as e:  # noqa: BLE001
+            if _browser_lost(session, e):
+                raise  # not a page mid-swap: there is no page any more
             # A URL canonicalisation can navigate, so a snapshot can land
             # exactly on the document swap. None tells the caller to skip a
             # check rather than fail the run.
@@ -631,6 +647,8 @@ def _snapshot(session, url: str):
             return session.bridge.run(session.page.evaluate(
                 "() => document.body.innerText")) or ""
         except Exception as e:  # noqa: BLE001
+            if _browser_lost(session, e):
+                raise  # not an unreadable page: there is no page any more
             logger.warning("Could not read the endpoint response: %s", e)
             return None
     return _driver(session)["content"]()
@@ -878,7 +896,31 @@ def _resolve_collection_index(session, args) -> None:
         logger.info("Collection %r is published (%s).",
                     handle, collection.get("title") or "no title")
 def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
-    """Fetch and parse one page. Mirrors playwright_scraper._fetch_one_page.
+    """Fetch and parse one page; a browser that closes under it is a failed load.
+
+    pyppeteer raises NetworkError ("Session closed") from the next page call
+    once the browser is gone. It used to escape as a crash: exit 1, and the
+    rows of every page before it thrown away. As a failed load it takes the
+    run's ordinary transport path instead: exit 6 with those rows written,
+    or exit 5 when there are none yet. Mirrors playwright_scraper.
+    """
+    try:
+        return _fetch_and_parse(session, args, pool, page_num, url)
+    except Exception as e:  # noqa: BLE001 — only a dead browser is caught
+        if not _browser_lost(session, e):
+            raise
+        logger.error("The browser closed while fetching page %d (%s: %s). "
+                     "Ending here: the rows gathered so far are kept and "
+                     "this page is reported as failed.", page_num,
+                     type(e).__name__,
+                     _mask_credentials(str(e)).splitlines()[0][:200]
+                     if str(e) else "")
+        return PageOutcome(page_num=page_num, url=url, load_failed=True,
+                           state="browser_closed")
+
+
+def _fetch_and_parse(session, args, pool, page_num: int, url: str) -> PageOutcome:
+    """Fetch and parse one page. Mirrors playwright_scraper._fetch_and_parse.
 
     The retry/rotate/wait policy is page_flow's and finish_run's; what differs
     here is only the driver calls. Kept structurally parallel on purpose —
@@ -925,6 +967,8 @@ def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome
                 load_failed = False
                 break
             except Exception as e:  # noqa: BLE001 — pyppeteer raises many types
+                if _browser_lost(session, e):
+                    raise  # another attempt cannot help; see _fetch_one_page
                 load_failed = True
                 # pyppeteer surfaces a dead proxy as a page error whose text
                 # carries Chromium's own name for it, exactly as Playwright
@@ -1305,7 +1349,8 @@ def scrape(args) -> int:
         outcomes.append(first)
 
         if not first.ok:
-            stop_reason = ("page_load_timeout" if first.load_failed
+            stop_reason = (("browser_closed" if first.state == "browser_closed"
+                            else "page_load_timeout") if first.load_failed
                            else f"blocked_{first.blocked_by}")
             blocked = first.blocked_by is not None
         elif first.state == "parse_failed":
@@ -1354,7 +1399,8 @@ def scrape(args) -> int:
                 outcome = _fetch_one_page(session, args, pool, page_num, url)
                 outcomes.append(outcome)
                 if not outcome.ok:
-                    stop_reason = ("page_load_timeout" if outcome.load_failed
+                    stop_reason = (("browser_closed" if outcome.state == "browser_closed"
+                                    else "page_load_timeout") if outcome.load_failed
                                    else f"blocked_{outcome.blocked_by}")
                     blocked = outcome.blocked_by is not None
                     break
