@@ -129,7 +129,7 @@ from product_parser import (DEFAULT_LOCALE, DEFAULT_MODE, PAGE_SIZE,
                             payload_currency, product_link_count,
                             product_url, references_own_assets,
                             search_endpoint)
-from output_writer import (dedupe_by_key, finish_run, EXIT_API_ERROR,
+from output_writer import (out_prefix_problem, dedupe_by_key, finish_run, EXIT_API_ERROR,
                            SOURCE_DEFAULT)
 import page_flow
 from page_flow import MIN_CARD_MATCHES
@@ -883,6 +883,11 @@ def _resolve_run_currency(session, args) -> None:
                 logger.info("Market %s prices in %s (read from %s).",
                             market or DEFAULT_LOCALE, code, handle)
                 return
+        logger.warning("The market's currency could not be read: the "
+                       "store's JSON answer carried no price_currency (a "
+                       "throttle or an error body reads as that). Rows will "
+                       "carry currency: null rather than a guessed code, and "
+                       "the run will not be reported as complete.")
     except Exception as e:                       # noqa: BLE001
         logger.warning("Could not read the market's currency (%s). Rows will "
                        "carry currency: null rather than a guessed code.",
@@ -957,6 +962,14 @@ def _resolve_collection_index(session, args) -> None:
         logger.info("Collection %r is published (%s).",
                     handle, collection.get("title") or "no title")
 
+def _page_stop_reason(o) -> str:
+    """Why a failed page ended the run, in the sidecar's vocabulary."""
+    if o.load_failed:
+        return {"browser_closed": "browser_closed",
+                "throttled": "throttled"}.get(o.state, "page_load_timeout")
+    return f"blocked_{o.blocked_by}"
+
+
 def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
     """Fetch and parse one page; a browser that closes under it is a failed load.
 
@@ -1024,7 +1037,15 @@ def _fetch_and_parse(session, args, pool, page_num: int, url: str) -> PageOutcom
     throttle_waits = 0
     html, state, load_failed = None, "ok", False
 
-    for block_attempt in range(block_retries + 1):
+    block_attempt = -1
+    while True:
+        # A throttle wait is NOT a block retry: it has a budget of its own
+        # (THROTTLE_WAITS), and spending the block budget on it made the
+        # no-pool run (one block retry) leave the loop before the "still
+        # throttled" branch could ever fire.
+        block_attempt += 1
+        if block_attempt > block_retries:
+            break
         logger.info("Fetching page %d/%d: %s", page_num, args.pages, url)
         # Retry a navigation timeout rather than ending the run on it. One
         # network flap on page 12 of 50 should not break the loop.
@@ -1102,6 +1123,7 @@ def _fetch_and_parse(session, args, pool, page_num: int, url: str) -> PageOutcom
                                "not help.", detail_of(session.page, html, status),
                                pause, throttle_waits, page_flow.THROTTLE_WAITS)
                 time.sleep(pause)
+                block_attempt -= 1
                 continue
             logger.error("Still throttled after %d wait(s). Reporting it as a "
                          "throttle rather than as an empty catalogue: the "
@@ -1335,8 +1357,8 @@ def _fetch_and_parse(session, args, pool, page_num: int, url: str) -> PageOutcom
             if listing.catalog_count is not None:
                 logger.info("The collection index reports products_count=%s "
                             "for %r. That is NOT a count of products the "
-                            "storefront serves — measured 472 against 180 "
-                            "and 3089 against 322 — so nothing is planned "
+                            "storefront serves — measured 1598 against 213 "
+                            "for one-pieces on 2026-12-03 — so nothing is planned "
                             "from it. It is recorded so the gap is visible.",
                             listing.catalog_count, listing.collection)
             if not listing.sort_applied:
@@ -1621,11 +1643,18 @@ def scrape(args) -> int:
             # how many pages 2..N there are to address at all.
             first = _fetch_one_page(session, args, pool, 1, target)
             outcomes.append(first)
+            if first.ok and not getattr(args, "resolved_currency", None):
+                # The first read happened before page 1, possibly through an
+                # exit that page 1 then rotated away from (or on a throttled
+                # moment). The session is now on an exit that served content:
+                # ask again, once, instead of labelling the whole run null.
+                _resolve_run_currency(session, args)
+                for r in first.products:
+                    if r.currency is None and r.price is not None:
+                        r.currency = getattr(args, "resolved_currency", None)
 
             if not first.ok:
-                stop_reason = (("browser_closed" if first.state == "browser_closed"
-                                else "page_load_timeout") if first.load_failed
-                               else f"blocked_{first.blocked_by}")
+                stop_reason = _page_stop_reason(first)
                 blocked = first.blocked_by is not None
             elif first.state == "parse_failed":
                 # Served, linked to products, parsed to nothing: OUR bug, and
@@ -1666,9 +1695,7 @@ def scrape(args) -> int:
                     failed = [o for o in rest if not o.ok]
                     if failed:
                         worst = min(failed, key=lambda o: o.page_num)
-                        stop_reason = (("browser_closed" if worst.state == "browser_closed"
-                                        else "page_load_timeout") if worst.load_failed
-                                       else f"blocked_{worst.blocked_by}")
+                        stop_reason = _page_stop_reason(worst)
                         blocked = any(o.blocked_by for o in rest)
                     elif exhausted:
                         stop_reason = "no_new_products"
@@ -1690,9 +1717,7 @@ def scrape(args) -> int:
                         outcome = _fetch_one_page(session, args, pool, page_num, url)
                         outcomes.append(outcome)
                         if not outcome.ok:
-                            stop_reason = (("browser_closed" if outcome.state == "browser_closed"
-                                            else "page_load_timeout") if outcome.load_failed
-                                           else f"blocked_{outcome.blocked_by}")
+                            stop_reason = _page_stop_reason(outcome)
                             blocked = outcome.blocked_by is not None
                             break
 
@@ -1765,7 +1790,9 @@ def scrape(args) -> int:
         fullest = max((n for _, n in counts), default=0)
         thin = [(p, n) for p, n in counts
                 if fullest and n < THIN_PAGE_SHARE * fullest]
-        last_page = max((p for p, _ in counts), default=0)
+        # The last page that HELD rows is the legitimately short one; the
+        # empty page after it is only how the run learned the listing ended.
+        last_page = max((p for p, n in counts if n), default=0)
         thin = [(p, n) for p, n in thin if p != last_page]
         if thin:
             logger.warning(
@@ -1797,6 +1824,13 @@ def scrape(args) -> int:
                         collection_from_url(args.url or ""),
                         args.catalog_count)
 
+    if not all_rows:
+        # The store's own answer that the target is not published, kept
+        # distinct from an empty result (see output_writer.finish_run).
+        if args.mode == "listing" and getattr(args, "collection_known", None) is False:
+            stop_reason = "unknown_collection"
+        elif args.mode == "product" and any(o.state == "not_found" for o in outcomes):
+            stop_reason = "unknown_product"
     ok_pages = [o for o in outcomes if o.ok]
     failed_pages = [o.page_num for o in outcomes if not o.ok]
     final_url = (max(ok_pages, key=lambda o: o.page_num).final_url
@@ -1827,8 +1861,8 @@ def scrape(args) -> int:
                  "catalog_count": getattr(args, "catalog_count", None),
                  "catalog_count_note":
                      ("the collection index's products_count; NOT a count of "
-                      "products the storefront serves (measured 472 against "
-                      "180 and 3089 against 322) — nothing is planned from it"
+                      "products the storefront serves (measured 2026-12-03: "
+                      "1598 against 213 for one-pieces) — nothing is planned from it"
                       if getattr(args, "catalog_count", None) is not None
                       else None),
                  "sort_applied": product_parser.SITE_DEFAULT_SORT,
@@ -2047,7 +2081,9 @@ def parse_args():
     p.add_argument("--dump-html", default=None, metavar="PATH",
                    help="Save the exact HTML the parser is given, on success as "
                         "well as failure. Useful when the row count is right but "
-                        "a column comes back empty — see TROUBLESHOOTING.md.")
+                        "a column comes back empty. One file per fetched page: "
+                        "PATH.page1, PATH.page2, … (PATH itself only with "
+                        "--pages 1).")
     p.add_argument("--headless", action="store_true", default=True)
     p.add_argument("--headful", dest="headless", action="store_false")
     args = p.parse_args()
@@ -2069,6 +2105,9 @@ def parse_args():
     conflict = page_flow.reconcile_url_flags(args, typed_url)
     if conflict:
         p.error(conflict)
+    out_problem = out_prefix_problem(args.out)
+    if out_problem:
+        p.error(out_problem)
 
     locale = (args.locale or DEFAULT_LOCALE).strip().lower()
     if locale != DEFAULT_LOCALE and not market_is_well_formed(locale):
@@ -2142,6 +2181,7 @@ def parse_args():
                        "the output is not one row. The run status will say "
                        "single_page_mode.", args.pages)
         args.pages = 1
+    page_flow.warn_search_cap(args)
     if args.limit < 1:
         p.error("--limit must be at least 1")
     if args.limit > product_parser.MAX_PAGE_SIZE:

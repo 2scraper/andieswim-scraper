@@ -1,6 +1,7 @@
 # Puppeteer engine, via pyppeteer.
 #
-# Downloads its own Chromium on first run.
+# Downloads its own Chromium on first run. That build is x86_64 and does not
+# start on Apple Silicon: pass an installed Chrome with --chromium-path there.
 #
 # Note: pyppeteer pins pyee<12 and urllib3<2.0, which conflict with playwright
 # and selenium respectively. Prefer a separate virtualenv for this engine.

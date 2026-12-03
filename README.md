@@ -23,8 +23,8 @@ python3 playwright_scraper.py \
 ```
 
 ```
-[+] Saved 180 products -> andieswim_products.json
-[+] Saved 180 products -> andieswim_products.csv
+[+] Saved 213 products -> andieswim_products.json
+[+] Saved 213 products -> andieswim_products.csv
 [+] Wrote run metadata -> andieswim_products.meta.json (status=complete)
 ```
 
@@ -45,7 +45,13 @@ fingerprint:
 | the same, **no `User-Agent` header at all** | HTTP 200 |
 | 20 requests in 4.9 s | 20 × HTTP 200 |
 
-Nothing is gated and no challenge has ever appeared on any capture.
+Nothing was gated in the measurements above. One thing has since appeared
+that the table does not show: on 2026-11-26 and again on 2026-12-03, from
+some addresses, Shopify's own edge answered part of the traffic with a
+"Verify your browser" / "Quick security check" page instead of the data (HTTP
+403 through the Scraper API, a page served with HTTP 200 in a browser). It
+came and went between identical requests. The scraper reads it as a block:
+it retries, then reports `blocked` (exit 3), never an empty catalogue.
 
 **One qualification, added 2026-10-13 and worth the sentence.** A third-party
 audit hit Cloudflare's own per-colo rate limit on this endpoint —
@@ -85,8 +91,11 @@ One is, and the precise answer matters more than "none":
 * **Not reCAPTCHA.** `recaptcha-v3-token` and `g-recaptcha-response` do
   appear in the page — inside that same Shopify bundle, as two entries in a
   list of field names it checks for. No reCAPTCHA is loaded.
+* **A Shopify "Verify your browser" interstitial**, intermittently since
+  2026-11-26 (see above). It renders no captcha widget and no sitekey, so
+  there is nothing to solve; it came and went between identical requests.
 * **Nothing else.** Zero Turnstile, DataDome, PerimeterX, Incapsula, Kasada
-  or AWS WAF markers, and no `data-sitekey`, across every capture.
+  or AWS WAF markers, and no `data-sitekey`, across the 2026-09 captures.
 * Checkout ships Shopify's own captcha. Out of scope, and
   [`robots.txt`](https://andieswim.com/robots.txt) asks agents not to
   complete checkouts automatically. This tool does not.
@@ -131,14 +140,15 @@ paths plug into — but the data is JSON on every route.
 | mode | reads | one row per |
 |---|---|---|
 | `listing` *(default)* | `/collections/{handle}` | **product** |
-| `search` | `/search?q=…` | **product** |
+| `search` | `/search/suggest.json?q=…` — **at most 10 results**, no page 2 | **product** |
 | `product` | `/products/{handle}` | **variant** |
 
 ```bash
 # a collection, three pages
 python3 playwright_scraper.py --url ".../collections/one-pieces" --pages 3
 
-# a keyword lookup
+# a keyword lookup (Shopify's predictive search: 10 results at most, so
+# --limit and --pages change nothing; for the catalogue use a collection)
 python3 playwright_scraper.py --mode search --query "bikini top"
 
 # one product, one row per size
@@ -162,29 +172,29 @@ which size is. Re-derive rather than trusting the split: count
 
 ## Measured on a real run
 
-`--url .../collections/one-pieces --pages 3`, 2026-09-18, from a datacenter
-address with no proxy and no key. Re-derive rather than trusting this table
+`--url .../collections/one-pieces --limit 50 --pages 10`, 2026-12-03, from a
+datacenter address with no proxy and no key. Re-derive rather than trusting this table
  — every figure comes from `<out>.json` and `<out>.meta.json`:
 
 | | |
 |---|---|
-| rows | **180**, status `complete` |
+| rows | **213**, status `complete`, `stop_reason: no_new_products` |
 | `title` · `price` · `currency` · `image_url` · `handle` · `product_type` | **100%** |
-| `base_sku` | **91.7%** — the 8.3% are bundles whose variants share no style code |
-| `original_price` / `discount_pct` | **45%** (81 of 180), discounts 20–75% |
-| price range | 30.00 – 142.00 USD |
-| in stock (any size) | 179 of 180 |
-| sizes available | all / some / none — **the split moves daily**; two runs hours apart gave 63/116/1 and 64/115/1. Count `variants_available` vs `variants_total` |
+| `base_sku` | **92.5%** (197 of 213) — the rest are bundles whose variants share no style code |
+| `original_price` / `discount_pct` | **43%** (91 of 213), discounts 20–60% |
+| price range | 54.00 – 154.00 USD |
+| in stock (any size) | 203 of 213 |
+| sizes available | all / some / none — 74 / 129 / 10 that day; **the split moves daily** (63/116/1 and 64/115/1 two runs hours apart on 2026-09-18). Count `variants_available` vs `variants_total` |
 
 Pagination, exercised with a smaller page size (at the default `--limit 250`
 most collections fit in one request):
 
 ```
---limit 50 --pages 4   ->  50 + 50 + 50 + 30 = 180 rows, pages 1-4,
-                           page+position unique on every row
+--limit 50 --pages 10  ->  50 + 50 + 50 + 50 + 13 = 213 rows, pages 1-5,
+                           page 6 empty, page+position unique on every row
 ```
 
-The whole catalogue, walked at `limit=250`: **250 + 250 + 250 + 22 = 772
+The whole catalogue, walked at `limit=250` on 2026-09-18: **250 + 250 + 250 + 22 = 772
 distinct handles**, no repeats, page 5 empty. The store's own
 `sitemap_products_1.xml` lists 753 product URLs and **every one of them is in
 those 772** — a strict superset with zero misses, which is what makes
@@ -196,13 +206,15 @@ those 772** — a strict superset with zero misses, which is what makes
 
 Read this before concluding the tool is broken.
 
-**`products_count` is not a product count.** `/collections.json` reports
-`one-pieces` at **472** and `all-swimwear` at **3089**, while the storefront
-serves **180** and **322** — against 772 published products in the whole
-store, so 3089 cannot be a count of anything a visitor can reach. It is not a
+**`products_count` is not a product count.** On 2026-12-03 the collection
+index reported `one-pieces` at **1598** and `all-swimwear` at **3143** while
+the storefront served **213** products in `one-pieces` (on 2026-09-18: 472
+against 180, and 3089 against 322) — against 772 published products in the
+whole store on that earlier day, so those numbers cannot be counts of anything
+a visitor can reach. It is not a
 variant count either (all-swimwear has 1997 variants). This scraper records
 it as `catalog_count` in the sidecar **with that warning** and plans nothing
-from it. A run that holds 180 of "472" is not short.
+from it. A run that holds 213 of "1598" is not short.
 
 **A misspelt collection handle returns 200 and an empty list.**
 `/collections/does-not-exist/products.json` answers HTTP 200 with
@@ -255,7 +267,7 @@ null.
 |---|---|---|
 | **Playwright** *(primary)* | `requirements-playwright.txt` | what the canary runs |
 | **Selenium** | `requirements-selenium.txt` | cannot use an authenticated remote CDP endpoint, and `--proxy-server` cannot authenticate at all |
-| **pyppeteer** | `requirements-puppeteer.txt` | effectively unmaintained; its own README points at Playwright |
+| **pyppeteer** | `requirements-puppeteer.txt` | effectively unmaintained; its own README points at Playwright. It downloads an x86_64 Chromium that does not start on Apple Silicon: pass an installed Chrome with `--chromium-path` (e.g. `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`) or use Playwright |
 | **Scraping Browser API** | `requirements.txt` only | `scraper_api_client.py` — no local browser |
 
 All three local engines produce **byte-identical output** on the same

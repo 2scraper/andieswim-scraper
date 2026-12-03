@@ -15,8 +15,17 @@ release notes say so at the top.
 > the run as exit **6** with the rows already gathered written, or exit **5**
 > before any row, instead of exit **1** with nothing written.
 
+> **Behaviour change:** a run whose priced rows carry no currency (the market's
+> currency could not be read) now ends `partial` with `stop_reason:
+> currency_unresolved` and exit **6**, not `complete` with exit 0; a mistyped
+> collection or product now exits **5** with `unknown_collection` /
+> `unknown_product` (nothing written) instead of exit 4; a throttled page
+> (HTTP 429 that outlasts its waits) is a failed page with `stop_reason:
+> throttled`, not the end of the listing.
+
 ### Changed
 
+- CI only: the Scraping Browser canary job moved to its own workflow, `canary-cdp.yml` (Mondays 03:47 UTC). It still fails on purpose without its secret, but no longer keeps the free canary's badge red.
 - CI only: the offline-checks job runs on `ubuntu-24.04` instead of `ubuntu-latest`, which moved to Ubuntu 26.04, where `actions/setup-python` has no Python 3.9 build. 3.9 stays the supported floor.
 - Docker: the image installs `libatomic1` before Playwright. Recent Playwright releases' Node driver needs it to run `playwright install` at all, and the slim base image does not ship it, so the image build failed.
 - CI only: the scheduled canary now starts at 03:27 UTC (Mondays) instead of 05:40, so canaries that share one Scraping Browser profile no longer start at the same time and lock each other out.
@@ -24,7 +33,19 @@ release notes say so at the top.
 
 ### Fixed
 
-- **A browser that closes mid-run no longer crashes the run or throws away its rows** (Playwright and pyppeteer). With a local Chromium killed 1.5 s after a navigation, Playwright's `TargetClosedError` and pyppeteer's `NetworkError` ("Session closed") escaped from the readiness wait as a traceback. The page now ends as a failed load with `stop_reason: browser_closed`, and the run takes its ordinary partial path. An endpoint read on a dead browser is no longer taken for an empty answer either: offline, a browser dying on page 2 used to end the run `complete` with exit 0. A page that is only navigating is still retried as before. The Selenium engine already ended such a run as exit 5 and is unchanged.
+- **A browser that closes mid-run no longer crashes the run or throws away its rows** (Playwright and pyppeteer). With a local Chromium killed 1.5 s after a navigation, Playwright's `TargetClosedError` and pyppeteer's `NetworkError` ("Session closed") escaped from the readiness wait as a traceback. The page now ends as a failed load with `stop_reason: browser_closed`, and the run takes its ordinary partial path. An endpoint read on a dead browser is no longer taken for an empty answer either: offline, a browser dying on page 2 used to end the run `complete` with exit 0. A page that is only navigating is still retried as before. Selenium now does the same: a killed Chrome, or Chrome and chromedriver together, ends as exit 6 with the rows kept and `stop_reason: browser_closed` (the second case used to be a `ConnectionRefusedError` traceback with nothing written).
+
+- **The market's currency is no longer silently lost.** A throttled or refused first request used to leave every row with `currency: null` in a run reported `complete`. The read now logs a warning when it fails, is repeated once after page 1 succeeds, and a run that still has priced rows without a currency is `partial`. In `--mode product` the sidecar's `currency` and `currency_source` are taken from the rows instead of being null beside rows that say USD.
+- **A throttled page (HTTP 429) is reported, not swallowed.** The wait for `Retry-After` no longer uses up the block-retry budget, so a page that stays throttled ends as `stop_reason: throttled` (exit 5 on page 1, exit 6 later with the earlier rows kept) instead of being read as the end of the listing and written as a complete run. Selenium (which reads the status from Navigation Timing; it cannot see `Retry-After`) and pyppeteer, which had no 429 handling at all, now share it. Selenium behind a proxy that answers 407 reports the proxy failure (exit 5) instead of "the collection does not exist".
+- **pyppeteer authenticates a proxy with a login again**: `page.authenticate` needs a CDP method current Chrome removed, so it crashed at once; it now answers the proxy's challenge through `Fetch.authRequired`. A browser that cannot start (pyppeteer's x86_64 Chromium on Apple Silicon) is exit 5 with a `--chromium-path` hint instead of a traceback.
+- **A mistyped collection or product is `unknown_collection` / `unknown_product`**, exit 5, with nothing written, as the README already promised; `--allow-empty` no longer turns it into a successful empty file.
+- **`--out` into a directory that does not exist** is a usage error (exit 2) before the run, not a `FileNotFoundError` after it. A missing or unreadable `--proxy-file` is exit 2 as well.
+- **`/en-us/` in a `--url` is rewritten to the bare path** (the US store has no prefix and 404s on it). `--locale` against a URL with no prefix now says the URL is the US store, and a malformed `--locale` says it is not a market.
+- **An empty `--proxy ""` / `--cdp-endpoint ""` switches off the value from `.env`.**
+- **`diff_runs.py`:** a JSON object instead of a list is a usage error, not a traceback; a listing run that stopped at its `--pages` limit is flagged before its rows are read as delistings; the `--force` hint no longer says "re-run the incomplete side" for a market or mode mismatch.
+- **The Scraper API client** now writes the same output contract as the browser engines (mode `listing`, collection, currency, `.meta.json`), refuses a foreign host before spending anything, recognises Shopify's "Verify your browser" page as a block, and retries the API's own 429/503.
+- `--mode search` warns that Shopify caps it at 10 results, so `--limit` and `--pages` do nothing; the README table says so. The "page N is thin" warning no longer fires for the real last page of a listing.
+- Docs: `.env.example` and a code comment no longer carry another store's examples, the README's sample counts are re-measured (2026-12-03: 213 products in `one-pieces`), and the claim that no challenge page ever appeared is replaced by the dated observation.
 
 ## [0.2.0] — 2026-10-15
 

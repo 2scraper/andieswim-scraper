@@ -1,0 +1,120 @@
+# The PAID path of this repository: the Scraping Browser API over CDP.
+#
+# Kept apart from canary.yml on purpose. This job cannot pass without a
+# secret, so without one it FAILS with an ::error:: naming the secret rather
+# than skipping green (a skipped job reads exactly like a passing one). Living
+# in the free canary's workflow, that deliberate failure kept the free badge
+# red every week and hid whether the parser or the site had really broken.
+#
+#     gh secret set ANDIESWIM_CDP_ENDPOINT --repo 2scraper/andieswim-scraper
+#
+# `secrets` is not available in a job-level `if`, so presence is tested
+# through job `env` and read in each step's `if`.
+#
+# Scraping Browser profile credentials expire after a period that varies; a
+# 401 from this job means the secret needs refreshing. Its own cron slot: no
+# two canaries share a minute.
+
+name: canary-cdp
+
+on:
+  schedule:
+    - cron: "47 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CANARY_URL: "https://andieswim.com/collections/one-pieces"
+
+jobs:
+  scraping-browser:
+    name: Scraping Browser API (needs a secret)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # `secrets` is not available in a job-level `if`, so presence is tested
+      # through job `env` and read in each step's `if`.
+      HAVE_CDP: ${{ secrets.ANDIESWIM_CDP_ENDPOINT != '' }}
+    steps:
+      - name: Missing secret
+        if: env.HAVE_CDP != 'true'
+        run: |
+          echo "::error::ANDIESWIM_CDP_ENDPOINT secret is not set, so the Scraping Browser path was NOT tested."
+          echo "This job exercises the PAID path — the one that has no free"
+          echo "equivalent to fall back on, and therefore the one worth"
+          echo "running before shipping, because credential-gated paths are"
+          echo "the paths nobody ran."
+          echo
+          echo "    gh secret set ANDIESWIM_CDP_ENDPOINT --repo 2scraper/andieswim-scraper"
+          echo
+          echo "Note the listing and product canaries need NO secret and cover"
+          echo "the parser end to end; what is untested is the CDP transport."
+          echo
+          echo "Scraping Browser profile credentials expire after a period that"
+          echo "varies; a 401 from this job means the secret needs refreshing."
+          exit 1
+
+      - uses: actions/checkout@v4
+        if: env.HAVE_CDP == 'true'
+      - uses: actions/setup-python@v5
+        if: env.HAVE_CDP == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        if: env.HAVE_CDP == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-playwright.txt
+
+      # The credential goes through the ENVIRONMENT, never a --proxy/--cdp
+      # flag on a command line: env_config.py already reads exactly
+      # this variable, and a secret in argv is readable by anything that can
+      # run `ps`.
+      - name: Run
+        if: env.HAVE_CDP == 'true'
+        id: run
+        env:
+          ANDIESWIM_CDP_ENDPOINT: ${{ secrets.ANDIESWIM_CDP_ENDPOINT }}
+        run: |
+          set +e
+          python playwright_scraper.py \
+            --url "$CANARY_URL" --pages 1 --format json --out canary_cdp
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Check what came back
+        if: env.HAVE_CDP == 'true'
+        env:
+          EXIT_CODE: ${{ steps.run.outputs.exit_code }}
+        run: |
+          python - <<'PY'
+          import json, os, sys
+          code = int(os.environ["EXIT_CODE"])
+          if code != 0:
+              print(f"::error::The Scraping Browser run exited {code}. "
+                    f"Exit 5 means the endpoint itself refused — a "
+                    f"profile_locked (another run holds this pid) or expired "
+                    f"credentials, not a fault in this code.")
+              sys.exit(1)
+          rows = json.load(open("canary_cdp.json"))
+          if len(rows) < 20:
+              print(f"::error::only {len(rows)} rows over CDP")
+              sys.exit(1)
+          # The marker check that matters on this path: 2Captcha's auto-solve
+          # extension injects `cf-turnstile` into every page it loads, and a
+          # repo that carried that marker would report this good page as
+          # blocked. This repo does not carry it — exit 0 here is
+          # the proof, since a false positive would have been exit 3.
+          print(f"{len(rows)} rows over the Scraping Browser, exit 0.")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always() && env.HAVE_CDP == 'true'
+        with:
+          name: canary-cdp
+          path: |
+            canary_cdp.json
+            canary_cdp.meta.json
+          if-no-files-found: ignore

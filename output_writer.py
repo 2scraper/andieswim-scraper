@@ -282,8 +282,8 @@ ROW_CLASS_BY_MODE = {"listing": Product, "search": Product, "product": Product}
 # All three qualify, but `product` qualifies for a different reason and it is
 # worth saying why. A listing names each product once, so its `sku` is unique
 # by construction. A product page emits one row per VARIANT, and a variant's
-# `sku` ("MB132464") is distinct from its siblings' and from the group's
-# ("MB132460") — 16 distinct variant skus on one pen, measured. So the key is
+# `sku` is distinct from its siblings' and from the product's own id (a
+# product document carries one sku per size, all different). So the key is
 # still unique; it just identifies something one level finer.
 UNIQUE_BY_SKU_MODES = ("listing", "search", "product")
 
@@ -542,6 +542,22 @@ EXIT_PARTIAL = 6
 EXIT_FETCH_FAILED = 5
 
 
+def out_prefix_problem(prefix: str) -> Optional[str]:
+    """Why `--out PREFIX` cannot be written, or None. Checked BEFORE a run.
+
+    A missing directory used to surface only after the whole scrape, as a
+    FileNotFoundError on the temp file and exit 1, throwing away what had been
+    fetched (and, paid, bought). Usage errors belong at the start.
+    """
+    folder = os.path.dirname(os.path.abspath(prefix)) or "."
+    if not os.path.isdir(folder):
+        return (f"--out {prefix!r}: the directory {folder!r} does not exist. "
+                f"Create it first; nothing is written until the end of a run.")
+    if not os.access(folder, os.W_OK | os.X_OK):
+        return f"--out {prefix!r}: the directory {folder!r} is not writable."
+    return None
+
+
 def write_run_meta(out_prefix: str, meta: dict) -> str:
     """Write a run-metadata sidecar next to the output, return its path.
 
@@ -717,6 +733,8 @@ def save(rows: Sequence[Any], out_prefix: str, fmt: str,
 # With no rows it exits EXIT_FETCH_FAILED (5) through `finish_run`'s
 # not-complete branch, not EXIT_NO_PRODUCTS: the store said there were
 # products, so "the catalogue is empty" would be the one wrong answer.
+# The store answered that the collection / product asked for is not published.
+UNKNOWN_TARGET_REASONS = ("unknown_collection", "unknown_product")
 COMPLETE_STOP_REASONS = ("completed", "pagination_exhausted", "no_new_products",
                          "page_cap_reached", "single_page_mode")
 
@@ -753,6 +771,42 @@ def finish_run(rows: Sequence[Any], out_prefix: str, fmt: str,
     # unification this file already carries — a rule keyed on a list of
     # names has a hole for every name nobody added to it.
     complete = stop_reason in COMPLETE_STOP_REASONS and not pages_failed
+
+    if not rows and stop_reason in UNKNOWN_TARGET_REASONS:
+        # The store says the thing asked for is not published. Not an empty
+        # result (exit 4) and not something `--allow-empty` should turn into a
+        # successful empty file: the requested content does not exist, which
+        # is a mistyped address far more often than a quiet catalogue. Nothing
+        # is written, so an earlier good output stays intact.
+        what = ("collection" if stop_reason == "unknown_collection"
+                else "product")
+        print(f"[!] The store does not publish this {what} ({stop_reason}) - "
+              f"check the handle. This is NOT an empty result; nothing was "
+              f"written. Exit {EXIT_FETCH_FAILED}.")
+        return EXIT_FETCH_FAILED
+
+    # A priced row with no currency is a price in no unit. The market's
+    # currency is read once per run from the store's JSON, and that single
+    # request can be throttled, refused by a dead exit or simply unanswered;
+    # when it was, every row of an otherwise perfect run carries
+    # `currency: null`. That run must not report `complete`: the documented
+    # contract is a currency on every priced row, and a consumer branching on
+    # `status` would otherwise load a file of unlabelled numbers.
+    unlabelled = sum(1 for r in rows if getattr(r, "price", None) is not None
+                     and getattr(r, "currency", None) is None)
+    if unlabelled and complete:
+        print(f"[!] {unlabelled} priced row(s) carry no currency - the "
+              f"market's currency was never read. Reporting the run as "
+              f"partial (currency_unresolved).")
+        stop_reason, complete = "currency_unresolved", False
+    # The currency the rows themselves state (a product document carries
+    # `price_currency` beside every price) is the run's currency; the sidecar
+    # must not say null beside rows that say USD.
+    codes = {r.currency for r in rows if getattr(r, "currency", None)}
+    if len(codes) == 1 and not (extra or {}).get("currency"):
+        extra = {**(extra or {}), "currency": next(iter(codes)),
+                 "currency_source": (extra or {}).get("currency_source")
+                 or "price_currency"}
     row_cls = ROW_CLASS_BY_MODE.get(mode, Product)
     write_stats: dict = {}
     rc = save(rows, out_prefix, fmt, allow_empty=allow_empty, row_cls=row_cls,

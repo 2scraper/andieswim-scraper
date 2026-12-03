@@ -201,7 +201,11 @@ def apply(args, keys=None, quiet=False):
     for env_name, dest in (keys or ENV_KEYS).items():
         if not hasattr(args, dest):
             continue
-        if getattr(args, dest):
+        current = getattr(args, dest)
+        # An EXPLICIT empty flag (`--proxy ""`, `--cdp-endpoint ""`) is the
+        # only way to switch off a value that .env supplies; precedence is
+        # flag, then environment, then .env, and an empty string is a flag.
+        if current or current == "":
             continue
         value = env_value(env_name)
         if value:

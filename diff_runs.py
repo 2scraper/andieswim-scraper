@@ -115,8 +115,23 @@ PRODUCT_MODE_ONLY_FIELDS = PROFILE_ONLY_FIELDS
 
 
 def _load(path: str) -> List[dict]:
+    """The rows of one run: a JSON list of objects, or ValueError saying why."""
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        rows = json.load(f)
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise ValueError(f"{path}: expected a JSON list of product objects, "
+                         f"got {type(rows).__name__}"
+                         + ("" if not isinstance(rows, list)
+                            else " holding non-object entries"))
+    return rows
+
+
+def _rows_or_none(path: str) -> Optional[List[dict]]:
+    """Like `_load`, but None for anything unreadable (the caller reports it)."""
+    try:
+        return _load(path)
+    except (OSError, ValueError):
+        return None
 
 
 def _by_sku(products: List[dict]) -> Tuple[Dict[str, dict], int]:
@@ -246,6 +261,7 @@ def _check_comparable(args) -> bool:
     this is a refusal with a --force escape hatch rather than a hard error.
     """
     problems = []
+    incomplete = False
     modes = {}
     for label, path in (("--old", args.old), ("--new", args.new)):
         status, meta = _run_status(path)
@@ -266,6 +282,7 @@ def _check_comparable(args) -> bool:
                 f"per sku. This tool diffs one row per sku on price, so there "
                 f"is nothing here it can compare.")
         if status != "complete":
+            incomplete = True
             problems.append(
                 f"{label} ({path}) was a {status!r} run — stopped after "
                 f"{meta.get('pages_completed')} of {meta.get('pages_requested')} "
@@ -293,9 +310,8 @@ def _check_comparable(args) -> bool:
     # this one has a consumer and a condition, it just should never fire.
     sorts = {}
     for label, path in (("--old", args.old), ("--new", args.new)):
-        try:
-            rows = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        rows = _rows_or_none(path)
+        if rows is None:
             continue
         seen = {r.get("sort") for r in rows if r.get("sort")}
         if len(seen) == 1:
@@ -326,9 +342,8 @@ def _check_comparable(args) -> bool:
     # share one: the euro markets all price in EUR and need not agree.
     locales = {}
     for label, path in (("--old", args.old), ("--new", args.new)):
-        try:
-            rows = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        rows = _rows_or_none(path)
+        if rows is None:
             continue
         seen = {r.get("locale") for r in rows if r.get("locale")}
         if len(seen) == 1:
@@ -359,8 +374,17 @@ def _check_comparable(args) -> bool:
         # early holds a slice rather than a collection.
         stop = meta.get("stop_reason")
         done = meta.get("pages_completed")
-        if stop and stop not in ("no_new_products", "completed",
-                                 "single_page_mode"):
+        if stop == "completed" and (meta.get("mode") or "listing") == "listing":
+            # A listing walk ends on its own with `no_new_products`. Ending on
+            # `completed` means the loop ran out of requested pages while the
+            # collection may have had more: a slice, whatever `status` says.
+            print(f"[i] {label} ({path}) stopped at its --pages limit "
+                  f"({meta.get('pages_requested')} page(s), page size "
+                  f"{meta.get('page_size')}), so it may hold only part of the "
+                  f"collection. A `removed` line may mean the product fell "
+                  f"beyond that limit rather than that it was delisted.")
+        elif stop and stop not in ("no_new_products", "completed",
+                                   "single_page_mode"):
             print(f"[i] {label} ({path}) stopped with stop_reason={stop!r} "
                   f"after {done} page(s), so it may hold only part of the "
                   f"listing. A `removed` line may mean the product fell "
@@ -370,7 +394,7 @@ def _check_comparable(args) -> bool:
             print(f"[i] {label} ({path}) reports catalog_count="
                   f"{meta['catalog_count']}. That is the collection index's "
                   f"`products_count` and is NOT a count of products the "
-                  f"storefront serves (measured 472 against 180) — do not "
+                  f"storefront serves (measured 2026-12-03: 1598 against 213) — do not "
                   f"read a gap against it as missing rows.")
 
     if not problems:
@@ -383,9 +407,14 @@ def _check_comparable(args) -> bool:
     print("[!] Refusing to diff these two runs:")
     for line in problems:
         print(f"      {line}")
-    print("    Re-run the incomplete side, or pass --force to compare anyway "
-          "(added/removed will include products that were simply never "
-          "fetched).")
+    if incomplete:
+        print("    Re-run the incomplete side, or pass --force to compare "
+              "anyway (added/removed will include products that were simply "
+              "never fetched).")
+    else:
+        print("    These runs are not like-for-like; pass --force to compare "
+              "them anyway (the differences above will show up as "
+              "added/removed/changed rows).")
     return False
 
 
@@ -414,7 +443,7 @@ def main() -> int:
     try:
         old = _load(args.old)
         new = _load(args.new)
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:
         print(f"[!] Could not read one of the input files: {e}")
         return 2
 

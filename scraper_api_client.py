@@ -56,10 +56,14 @@ from typing import Optional
 
 import requests
 
-from product_parser import (BOT_CHALLENGE_MARKERS, endpoint_for,
-                            detect_bot_challenge, detect_page_state,
-                            parse_product_detail, parse_products)
-from output_writer import save
+import product_parser
+from product_parser import (BOT_CHALLENGE_MARKERS, PAGE_SIZE,
+                            collection_from_url, detect_bot_challenge,
+                            endpoint_for, is_product_url, is_supported_url,
+                            load_payload, locale_from_url,
+                            parse_product_detail, parse_products,
+                            payload_currency)
+from output_writer import finish_run, EXIT_BLOCKED
 import env_config
 import page_flow
 
@@ -147,13 +151,36 @@ def _build_wait_for(args) -> Optional[dict]:
     return None
 
 
-def fetch_html(args) -> str:
+# The API's own "try again" answers. 503 {"error":"Service overloaded"} was
+# measured 2026-11-29 answering in 0.1-0.2 s with `price: 0` while the very
+# next request passed, so a retry is free and is worth a few seconds. 422
+# (a bad cdpurl) and 402 (no balance) are NOT here: they would fail again.
+API_RETRY_STATUSES = (429, 502, 503, 504)
+API_BUSY_RETRIES = 3
+API_BUSY_PAUSE_CAP_S = 30.0
+
+
+def _busy_pause(resp, args, attempt: int) -> float:
+    """Seconds before re-asking an overloaded API: Retry-After if it sent
+    one, else --retry-delay stepped by attempt; always capped."""
+    try:
+        stated = float(resp.headers.get("retry-after"))
+        if stated >= 0:
+            return min(stated, API_BUSY_PAUSE_CAP_S)
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return min(max(0.0, float(args.retry_delay)) * attempt,
+               API_BUSY_PAUSE_CAP_S)
+
+
+def fetch_html(args, target: Optional[str] = None) -> str:
     # The ENDPOINT, not the page the user typed. Everything this repo reads
     # is published as JSON beside the human URL, and the human URL publishes
     # none of it: a collection page's markup holds no product grid and a
     # product page no Product JSON-LD (see product_parser). Fetching the page
     # here would spend a paid request to get five recommendation-widget links.
-    target = endpoint_for(args.url)
+    if target is None:
+        target = endpoint_for(args.url)
     if target != args.url:
         logger.info("Fetching the store's own endpoint rather than the page: "
                     "%s", target)
@@ -175,16 +202,28 @@ def fetch_html(args) -> str:
         logger.info("Routing through an existing browser session: %s",
                     _mask_credentials(args.cdp_url))
 
-    logger.info("POST %s (url=%s)", SYNC_ENDPOINT, target)
-    resp = requests.post(
-        SYNC_ENDPOINT,
-        headers={"Authorization": f"Bearer {args.key}", "Content-Type": "application/json"},
-        json=payload,
-        # Give the HTTP call more headroom than the API-side task timeout,
-        # otherwise a task that legitimately runs the full 120s looks like
-        # a client-side network failure.
-        timeout=min(args.timeout, MAX_API_TIMEOUT) + 30,
-    )
+    for busy_attempt in range(API_BUSY_RETRIES + 1):
+        logger.info("POST %s (url=%s)", SYNC_ENDPOINT, target)
+        resp = requests.post(
+            SYNC_ENDPOINT,
+            headers={"Authorization": f"Bearer {args.key}", "Content-Type": "application/json"},
+            json=payload,
+            # Give the HTTP call more headroom than the API-side task timeout,
+            # otherwise a task that legitimately runs the full 120s looks like
+            # a client-side network failure.
+            timeout=min(args.timeout, MAX_API_TIMEOUT) + 30,
+        )
+        if (resp.status_code in API_RETRY_STATUSES
+                and busy_attempt < API_BUSY_RETRIES):
+            pause = _busy_pause(resp, args, busy_attempt + 1)
+            logger.warning("The Scraper API answered HTTP %d (%s) — it is "
+                           "busy, not refusing. Asking again in %.0fs "
+                           "(%d/%d); such an answer is not billed.",
+                           resp.status_code, resp.text[:80].strip(), pause,
+                           busy_attempt + 1, API_BUSY_RETRIES)
+            time.sleep(pause)
+            continue
+        break
 
     # The API returns its own per-task metadata (price, timings, status)
     # in an x-debug header — worth logging, it's the only place the real
@@ -263,23 +302,25 @@ def _run_once(args, attempt: int = 1, attempts: int = 1) -> int:
             f.write(html)
         logger.info("Raw HTML written to %s", args.dump_html)
 
-    # Same policy as the browser engines: the status decides the blocked
-    # case, because this site's refusal has no marker to detect.
-    state = detect_page_state(html, status=upstream_status, url=args.url)
-    if state == "blocked":
+    # The SAME classifier the browser engines use, called the way they call
+    # it: it returns (state, detail). This used to compare the whole tuple to
+    # the string "blocked", which is never equal, so a 403 "Verify your
+    # browser" page from Shopify fell through to the parser, parsed to zero
+    # rows and ended as exit 4 — an empty catalogue — with no retry.
+    state, detail = page_flow.classify_with_reason(
+        html, upstream_status, args.url)
+    if state in ("blocked", "captcha", "throttled"):
         dump = f"{args.out}_scraperapi_debug.html"
         with open(dump, "w", encoding="utf-8") as f:
             f.write(html)
         logger.error(
-            "The store did not serve the Scraper API's request (upstream "
-            "HTTP %s, %d bytes) — saved to %s. Worth knowing before you go "
-            "looking for an exit: this site served an ordinary datacenter "
-            "address on every mode measured (2026-09-17), so a refusal here "
-            "is unusual rather than expected. Retry first; --cdp-url routes "
-            "through a Scraping Browser session if it persists. This is exit "
-            "3, distinct from an empty result (exit 4).",
-            upstream_status, len(html), dump)
-        return 3
+            "The store did not serve the Scraper API's request: %s (%s; "
+            "upstream HTTP %s, %d bytes) — saved to %s. A refusal here is "
+            "not final: retry (--retries), or route through a Scraping "
+            "Browser session with --cdp-url. This is exit 3, distinct from "
+            "an empty result (exit 4).",
+            state, detail, upstream_status, len(html), dump)
+        return EXIT_BLOCKED
 
     vendor = detect_bot_challenge(html)
     if vendor:
@@ -288,18 +329,21 @@ def _run_once(args, attempt: int = 1, attempts: int = 1) -> int:
             vendor, len(html),
         )
         logger.error("A challenge page is not a final answer — retry before "
-                     "concluding anything (--retries). On this store no challenge "
-                     "has been observed at all: pass --cdp-url to route "
-                     "through a Scraping Browser session, or use "
+                     "concluding anything (--retries): pass --cdp-url to "
+                     "route through a Scraping Browser session, or use "
                      "playwright_scraper.py / puppeteer_scraper.py directly.")
-        return 3
+        return EXIT_BLOCKED
 
+    market = product_parser.market_from_url(args.url)
+    collection = collection_from_url(args.url)
     if args.mode == "product":
         # One row per VARIANT — the same shape the local engines produce, so
-        # downstream code does not branch on which engine fetched.
+        # downstream code does not branch on which engine fetched. The
+        # product document carries its own price_currency.
         products = parse_product_detail(html, args.url, mode=args.mode)
     else:
-        products = parse_products(html, args.url, mode=args.mode)
+        products = parse_products(html, args.url, mode=args.mode,
+                                  collection=collection)
     if args.category:
         for row in products:
             row.category = args.category
@@ -311,9 +355,71 @@ def _run_once(args, attempt: int = 1, attempts: int = 1) -> int:
             f.write(html)
         logger.warning("0 rows parsed — saved the raw response to %s so "
                        "you can see what actually came back.", dump)
-        return 4
+        if not args.allow_empty:
+            return 4
 
-    return save(products, args.out, args.format, allow_empty=args.allow_empty)
+    currency, currency_source = None, None
+    if products and args.mode != "product":
+        currency = _resolve_currency(args, products[0].handle, market)
+        if currency:
+            currency_source = "price_currency"
+            for row in products:
+                if row.currency is None:
+                    row.currency = currency
+
+    if args.mode == "product":
+        stop_reason = "single_page_mode"
+    elif args.mode == "search":
+        stop_reason = "page_cap_reached"      # one response, no page 2
+    elif len(products) >= PAGE_SIZE:
+        # This client fetches page 1 only. A full page may be followed by
+        # more, so that is a partial run, not a complete one.
+        stop_reason = "single_page_only"
+        logger.warning("Page 1 came back full (%d rows) and this client "
+                       "reads page 1 only; the listing may continue. Use a "
+                       "browser engine with --pages for the rest.",
+                       len(products))
+    else:
+        stop_reason = "completed"
+
+    extra = None
+    if args.mode != "product":
+        extra = {"total_results": None, "pages_available": None,
+                 "page_size": PAGE_SIZE,
+                 "locale": locale_from_url(args.url),
+                 "currency": currency, "currency_source": currency_source,
+                 "collection": collection, "catalog_count": None,
+                 "sort_applied": product_parser.SITE_DEFAULT_SORT,
+                 "sort_is_configurable": False,
+                 "capped_by_site": args.mode == "search"}
+    return finish_run(products, args.out, args.format, args.allow_empty,
+                      blocked=False, stop_reason=stop_reason,
+                      pages_requested=1, pages_completed=1,
+                      pages_failed=[], mode=args.mode,
+                      start_url=args.url, final_url=args.url, extra=extra)
+
+
+def _resolve_currency(args, handle: Optional[str], market) -> Optional[str]:
+    """The market's currency, read from the store's own product document.
+
+    One extra API task (the listing payload states no currency). A failure
+    leaves it None and says so: rows carry null rather than a guessed code.
+    """
+    if not handle:
+        return None
+    doc = product_parser.product_json_endpoint(handle, market)
+    try:
+        text, _ = fetch_html(args, target=doc)
+    except (requests.RequestException, RuntimeError) as e:
+        logger.warning("Could not read the market's currency (%s). Rows "
+                       "will carry currency: null.", _mask_credentials(str(e)))
+        return None
+    code = payload_currency(load_payload(text))
+    if not code:
+        logger.warning("The market's currency could not be read (the "
+                       "product document carried no price_currency). Rows "
+                       "will carry currency: null.")
+    return code
 
 
 def parse_args():
@@ -336,10 +442,10 @@ def parse_args():
                         "unless ANDIESWIM_URL is set in the environment or "
                         "in .env.")
     p.add_argument("--mode", choices=["listing", "search", "product"],
-                   default="category",
+                   default="listing",
                    help="Same three modes as the browser engines, and the "
-                        "same default. product emits one row per variant out "
-                        "of the page's ProductGroup.")
+                        "same default. product emits one row per variant, "
+                        "read from the store's /products/{handle}.json.")
     p.add_argument("--category", default=None, help="Label to tag output rows with. Defaults to the category segment of the URL, so the column is never empty just because the flag was omitted.")
     p.add_argument("--format", choices=["json", "csv", "both"], default="both")
     p.add_argument("--out", default="andieswim_products_scraperapi", help="Output file prefix")
@@ -369,6 +475,10 @@ def parse_args():
     p.add_argument("--dump-html", default=None,
                    help="Also write the raw returned HTML to this path (always, even on success)")
     args = p.parse_args()
+    # An EXPLICIT empty --cdp-url means "no CDP, whatever .env says". The
+    # flag's default is None, so "" can only have been typed; env_config
+    # treats any falsy value as unset and would refill it from .env.
+    cdp_cleared = args.cdp_url == ""
     # This client uses --key and --cdp-url rather than --twocaptcha-key and
     # --cdp-endpoint, so the env mapping is spelled out instead of defaulted.
     env_config.apply(args, keys={
@@ -376,9 +486,24 @@ def parse_args():
         "ANDIESWIM_CDP_ENDPOINT": "cdp_url",
         "ANDIESWIM_URL": "url",
     })
+    if cdp_cleared:
+        args.cdp_url = None
     if not args.url:
         p.error("no --url given, and ANDIESWIM_URL is not set in the environment "
                 "or in .env.")
+    # Refused BEFORE any paid call, exactly as the browser engines do. The
+    # endpoint builder re-addresses whatever host it is given to this
+    # store, so a typo'd host used to cost two billed requests and then
+    # report an empty collection.
+    supported, why = is_supported_url(args.url)
+    if not supported:
+        p.error(f"{args.url!r} {why}.")
+    if args.mode == "product" and not is_product_url(args.url):
+        p.error(f"--mode product expects a /products/{{handle}} URL; "
+                f"{args.url!r} is not one.")
+    if args.mode != "product" and is_product_url(args.url):
+        p.error(f"{args.url!r} is a single product page. Use --mode product "
+                f"for it, or pass a category or /search URL.")
     return args
 
 
