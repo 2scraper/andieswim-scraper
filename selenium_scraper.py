@@ -130,7 +130,7 @@ from product_parser import (DEFAULT_LOCALE, DEFAULT_MODE, PAGE_SIZE,
                             payload_currency, product_link_count,
                             product_url, references_own_assets,
                             search_endpoint)
-from output_writer import (dedupe_by_key, finish_run, EXIT_API_ERROR,
+from output_writer import (out_prefix_problem, dedupe_by_key, finish_run, EXIT_API_ERROR,
                            SOURCE_DEFAULT)
 import page_flow
 from page_flow import MIN_CARD_MATCHES
@@ -283,6 +283,52 @@ def _cdp_host_port(endpoint: str) -> str:
     return f"{host}{port}"
 
 
+# What a dead driver raises that page_flow.browser_gone does not know. Measured
+# 2026-12-03 by kill -9 on a local Chromium under chromedriver: Chrome alone
+# gone gives InvalidSessionIdException (already known); Chrome AND chromedriver
+# gone gives urllib3's MaxRetryError / NewConnectionError, which is not a
+# WebDriverException at all and used to escape as a traceback (exit 1, every
+# gathered row lost).
+_DRIVER_GONE_TYPES = ("MaxRetryError", "NewConnectionError",
+                      "ConnectionRefusedError", "ProtocolError")
+
+
+def _browser_gone(exc: BaseException) -> bool:
+    """True when the browser or its chromedriver is gone, not a busy page."""
+    return (page_flow.browser_gone(exc)
+            or type(exc).__name__ in _DRIVER_GONE_TYPES
+            or "Connection refused" in str(exc))
+
+
+def _page_stop_reason(o) -> str:
+    """Why a failed page ended the run, in the sidecar's vocabulary."""
+    if o.load_failed:
+        return {"browser_closed": "browser_closed",
+                "throttled": "throttled"}.get(o.state, "page_load_timeout")
+    return f"blocked_{o.blocked_by}"
+
+
+def _nav_status(driver) -> Optional[int]:
+    """The navigation's HTTP status, or None when it cannot be read.
+
+    chromedriver's `get()` returns nothing, but Chrome keeps the response
+    status of the last navigation in Navigation Timing (`responseStatus`).
+    Measured 2026-12-03: 200 and 404 on this store's JSON routes, and 407
+    when a proxy refused the request, which otherwise reads as an EMPTY body
+    with no exception. Without the status a 429 was invisible here and a
+    refused proxy looked like a store answering 404.
+    """
+    try:
+        value = driver.execute_script(
+            "var e = performance.getEntriesByType('navigation')[0];"
+            "return e ? e.responseStatus : null;")
+    except WebDriverException as e:
+        if _browser_gone(e):
+            raise
+        return None
+    return value if isinstance(value, int) and value > 0 else None
+
+
 class _Session:
     """One Chrome driver, relaunchable onto a different exit.
 
@@ -427,6 +473,8 @@ def _driver(session):
         try:
             return driver.page_source
         except WebDriverException as e:
+            if _browser_gone(e):
+                raise
             # A URL canonicalisation can navigate, so a snapshot can land on
             # the document swap. None tells the caller to skip a check rather
             # than fail the run.
@@ -523,6 +571,8 @@ def _snapshot(session, url: str):
             return session.driver.execute_script(
                 "return document.body.innerText;") or ""
         except WebDriverException as e:
+            if _browser_gone(e):
+                raise
             logger.warning("Could not read the endpoint response: %s", e)
             return None
     return _driver(session)["content"]()
@@ -643,7 +693,19 @@ def _fetch_text(session, url: str, timeout_ms: int = 30000) -> str:
     # chromedriver has no per-call navigation timeout; the driver-level one
     # is set when the session opens, which is why nothing is passed here.
     session.driver.get(url)
-    return _snapshot(session, url) or ""
+    body = _snapshot(session, url) or ""
+    if not body:
+        status = _nav_status(session.driver)
+        if status == 407:
+            raise RuntimeError("the proxy answered HTTP 407 (it wants a "
+                               "login this engine cannot send); the store "
+                               "never answered")
+        if status != 404:
+            # An empty body is the store's 404 ONLY when the navigation
+            # says 404. Without that, nothing arrived and an absence must
+            # not be read as "not published".
+            raise RuntimeError("empty answer (HTTP %s)" % (status or "?"))
+    return body
 
 
 def _resolve_run_currency(session, args) -> None:
@@ -707,6 +769,11 @@ def _resolve_run_currency(session, args) -> None:
                 logger.info("Market %s prices in %s (read from %s).",
                             market or DEFAULT_LOCALE, code, handle)
                 return
+        logger.warning("The market's currency could not be read: the "
+                       "store's JSON answer carried no price_currency (a "
+                       "throttle or an error body reads as that). Rows will "
+                       "carry currency: null rather than a guessed code, and "
+                       "the run will not be reported as complete.")
     except Exception as e:                       # noqa: BLE001
         logger.warning("Could not read the market's currency (%s). Rows will "
                        "carry currency: null rather than a guessed code.",
@@ -762,10 +829,17 @@ def _resolve_collection_index(session, args) -> None:
                        "being able to rule out a mistyped handle.",
                        handle, _mask_credentials(str(e)))
         return
-    # An empty body IS the answer here: the JSON route spells a missing
-    # handle as a 404 with no bytes at all. It is reported as "not
-    # published" rather than as "could not tell", because those want
-    # different things from the reader.
+    # A missing handle is a 404; a body that does not parse is only that when
+    # the navigation SAYS 404. A throttle's plain-text 429 parses to nothing
+    # too, and reading it as "not published" would send the reader to check a
+    # handle that was fine.
+    if collection is None and _nav_status(session.driver) not in (404, None):
+        logger.warning("Could not check whether %r is a published collection "
+                       "(the answer was HTTP %s, not a 404). A zero-row run "
+                       "will report `empty` without being able to rule out a "
+                       "mistyped handle.", handle,
+                       _nav_status(session.driver))
+        return
     args.collection_known = collection is not None
     args.catalog_count = (collection or {}).get("products_count")
     if not isinstance(args.catalog_count, int):
@@ -780,8 +854,34 @@ def _resolve_collection_index(session, args) -> None:
     else:
         logger.info("Collection %r is published (%s).",
                     handle, collection.get("title") or "no title")
+
+
 def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
-    """Fetch and parse one page. Mirrors playwright_scraper._fetch_one_page.
+    """Fetch and parse one page; a browser that dies under it is a failed load.
+
+    Chrome killed gives InvalidSessionIdException and chrome plus chromedriver
+    killed gives urllib3's MaxRetryError; the latter escaped as a traceback
+    (exit 1) with every gathered row lost. As a failed load it takes the
+    run's ordinary transport path instead: exit 6 with the rows written, or
+    exit 5 when there are none yet. Mirrors playwright_scraper (#15).
+    """
+    try:
+        return _fetch_and_parse(session, args, pool, page_num, url)
+    except Exception as e:  # noqa: BLE001 — only a dead browser is caught
+        if not _browser_gone(e):
+            raise
+        logger.error("The browser closed while fetching page %d (%s: %s). "
+                     "Ending here: the rows gathered so far are kept and "
+                     "this page is reported as failed.", page_num,
+                     type(e).__name__,
+                     _mask_credentials(str(e)).splitlines()[0][:200]
+                     if str(e) else "")
+        return PageOutcome(page_num=page_num, url=url, load_failed=True,
+                           state="browser_closed")
+
+
+def _fetch_and_parse(session, args, pool, page_num: int, url: str) -> PageOutcome:
+    """Fetch and parse one page. Mirrors playwright_scraper._fetch_and_parse.
 
     Kept structurally parallel to its twins on purpose — "all three engines
     agree" is checked by reading them side by side as well as by the smoke
@@ -807,27 +907,43 @@ def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome
     # keeps coming back as a challenge would otherwise buy one solve per
     # rotation, which is how a run quietly turns into a bill.
     budget = page_flow.SolveBudget()
+    throttle_waits = 0
 
-    for block_attempt in range(block_retries + 1):
+    block_attempt = -1
+    while True:
+        # A throttle wait is NOT a block retry: it has a budget of its own
+        # (THROTTLE_WAITS). Spending the block budget on it made the no-pool
+        # run (one block retry) leave the loop before "still throttled".
+        block_attempt += 1
+        if block_attempt > block_retries:
+            break
         logger.info("Fetching page %d/%d: %s", page_num, args.pages, url)
         load_failed, exit_failed = False, None
-        # NO status here, and that is chromedriver rather than an oversight.
-        # `driver.get()` returns None and the WebDriver protocol exposes no
-        # response status at all, so this engine cannot do what its twins do.
-        # Bound as an explicit None so the classifier is called identically in
-        # all three and a reader can see WHICH engine lacks the signal.
-        #
-        # What covers the gap is the BODY: detect_page_state reads the edge's
-        # own throttle wording (`local_rate_limited`) as a secondary signal,
-        # so a 429 still reaches `throttled` here — one rung weaker than a
-        # status, and the only rung this engine has.
+        # `driver.get()` returns None, but Chrome keeps the navigation's
+        # status in Navigation Timing; `_nav_status` reads it after the load
+        # (measured 2026-12-03: 200/404/407). `Retry-After` is NOT readable
+        # from the page, so a throttle waits page_flow's own backoff.
         status, retry_after = None, None
         for attempt in range(1, args.retries + 1):
             try:
                 session.driver.get(url)
                 load_failed = False
+                status = _nav_status(session.driver)
+                if status == 407:
+                    # A proxy that wants a login this engine cannot send
+                    # answers 407 and Chrome shows an EMPTY page without
+                    # raising, which the run read as a store answering 404.
+                    exit_failed = "HTTP 407 from the proxy"
+                    load_failed = True
+                    logger.error("The proxy answered HTTP 407: it wants a "
+                                 "login and this engine cannot send one "
+                                 "(--proxy-server takes an address only). "
+                                 "Use playwright_scraper.py for an "
+                                 "authenticated proxy.")
                 break
             except (TimeoutException, WebDriverException) as e:
+                if _browser_gone(e):
+                    raise  # another attempt cannot help; see _fetch_one_page
                 text = str(e)
                 reason = next((m for m in _PROXY_ERROR_MARKERS if m in text), "")
                 load_failed = True
@@ -858,6 +974,32 @@ def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome
 
         html = _snapshot(session, url) or ""
         state = page_flow.classify(html, status, d["current_url"]())
+
+        # A throttle is not a block and not a transient fault: re-asking at
+        # once is what caused it. Wait, out of a budget of its own, at the
+        # SAME exit. After the budget it is a failed page, never an "empty
+        # page" that would read as the end of the listing.
+        if state == "throttled":
+            if throttle_waits < page_flow.THROTTLE_WAITS:
+                pause = page_flow.throttle_pause(retry_after, throttle_waits + 1)
+                throttle_waits += 1
+                logger.warning("The edge is throttling (HTTP %s). Waiting "
+                               "%.0fs at the SAME exit and asking again "
+                               "(%d/%d) — this is not a block and a "
+                               "different address would not help.",
+                               status or "?", pause, throttle_waits,
+                               page_flow.THROTTLE_WAITS)
+                time.sleep(pause)
+                block_attempt -= 1
+                continue
+            logger.error("Still throttled after %d wait(s). Reporting it as a "
+                         "throttle rather than as an empty catalogue: the "
+                         "store never answered this page.",
+                         page_flow.THROTTLE_WAITS)
+            outcome.load_failed = True
+            outcome.state = "throttled"
+            outcome.final_url = d["current_url"]()
+            return outcome
 
         # A JSON endpoint arrives complete, so a listing is parseable in the
         # FIRST response and there is nothing to wait for on a healthy page.
@@ -1028,9 +1170,10 @@ def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome
             if listing.catalog_count is not None:
                 logger.info("The collection index reports products_count=%s "
                             "for %r. That is NOT a count of products the "
-                            "storefront serves — measured 472 against 180 "
-                            "and 3089 against 322 — so nothing is planned "
-                            "from it. It is recorded so the gap is visible.",
+                            "storefront serves — measured 1598 against 213 "
+                            "for one-pieces on 2026-12-03 — so nothing is "
+                            "planned from it. It is recorded so the gap is "
+                            "visible.",
                             listing.catalog_count, listing.collection)
             if not listing.sort_applied:
                 logger.warning("The URL carries sort_by=%r, and the JSON "
@@ -1196,10 +1339,18 @@ def scrape(args) -> int:
 
         first = _fetch_one_page(session, args, pool, 1, target)
         outcomes.append(first)
+        if first.ok and not getattr(args, "resolved_currency", None):
+            # The first read happened before page 1, possibly through an exit
+            # that page 1 then rotated away from (or on a throttled moment).
+            # The session is now on an exit that served content: ask again,
+            # once, instead of labelling the whole run null.
+            _resolve_run_currency(session, args)
+            for r in first.products:
+                if r.currency is None and r.price is not None:
+                    r.currency = getattr(args, "resolved_currency", None)
 
         if not first.ok:
-            stop_reason = ("page_load_timeout" if first.load_failed
-                           else f"blocked_{first.blocked_by}")
+            stop_reason = _page_stop_reason(first)
             blocked = first.blocked_by is not None
         elif first.state == "parse_failed":
             # Served, linked to products, parsed to nothing: OUR bug, and it
@@ -1247,8 +1398,7 @@ def scrape(args) -> int:
                 outcome = _fetch_one_page(session, args, pool, page_num, url)
                 outcomes.append(outcome)
                 if not outcome.ok:
-                    stop_reason = ("page_load_timeout" if outcome.load_failed
-                                   else f"blocked_{outcome.blocked_by}")
+                    stop_reason = _page_stop_reason(outcome)
                     blocked = outcome.blocked_by is not None
                     break
 
@@ -1294,7 +1444,7 @@ def scrape(args) -> int:
         fullest = max((n for _, n in counts), default=0)
         thin = [(p, n) for p, n in counts
                 if fullest and n < THIN_PAGE_SHARE * fullest]
-        last_page = max((p for p, _ in counts), default=0)
+        last_page = max((p for p, n in counts if n), default=0)
         thin = [(p, n) for p, n in thin if p != last_page]
         if thin:
             logger.warning(
@@ -1324,6 +1474,13 @@ def scrape(args) -> int:
                         collection_from_url(args.url or ""),
                         args.catalog_count)
 
+    if not all_rows:
+        # The store's own answer that the target is not published, kept
+        # distinct from an empty result (see output_writer.finish_run).
+        if args.mode == "listing" and getattr(args, "collection_known", None) is False:
+            stop_reason = "unknown_collection"
+        elif args.mode == "product" and any(o.state == "not_found" for o in outcomes):
+            stop_reason = "unknown_product"
     ok_pages = [o for o in outcomes if o.ok]
     failed_pages = [o.page_num for o in outcomes if not o.ok]
     final_url = (max(ok_pages, key=lambda o: o.page_num).final_url
@@ -1345,8 +1502,9 @@ def scrape(args) -> int:
                  "catalog_count": getattr(args, "catalog_count", None),
                  "catalog_count_note":
                      ("the collection index's products_count; NOT a count of "
-                      "products the storefront serves (measured 472 against "
-                      "180 and 3089 against 322) — nothing is planned from it"
+                      "products the storefront serves (measured 2026-12-03: "
+                      "1598 against 213 for one-pieces) — nothing is planned "
+                      "from it"
                       if getattr(args, "catalog_count", None) is not None
                       else None),
                  "sort_applied": product_parser.SITE_DEFAULT_SORT,
@@ -1565,7 +1723,9 @@ def parse_args():
     p.add_argument("--dump-html", default=None, metavar="PATH",
                    help="Save the exact HTML the parser is given, on success as "
                         "well as failure. Useful when the row count is right but "
-                        "a column comes back empty — see TROUBLESHOOTING.md.")
+                        "a column comes back empty. One file per fetched page: "
+                        "PATH.page1, PATH.page2, … (PATH itself only with "
+                        "--pages 1).")
     p.add_argument("--headless", action="store_true", default=True)
     p.add_argument("--headful", dest="headless", action="store_false")
     args = p.parse_args()
@@ -1587,6 +1747,9 @@ def parse_args():
     conflict = page_flow.reconcile_url_flags(args, typed_url)
     if conflict:
         p.error(conflict)
+    out_problem = out_prefix_problem(args.out)
+    if out_problem:
+        p.error(out_problem)
 
     locale = (args.locale or DEFAULT_LOCALE).strip().lower()
     if locale != DEFAULT_LOCALE and not market_is_well_formed(locale):
@@ -1660,6 +1823,7 @@ def parse_args():
                        "the output is not one row. The run status will say "
                        "single_page_mode.", args.pages)
         args.pages = 1
+    page_flow.warn_search_cap(args)
     if args.limit < 1:
         p.error("--limit must be at least 1")
     if args.limit > product_parser.MAX_PAGE_SIZE:

@@ -138,7 +138,7 @@ from product_parser import (DEFAULT_LOCALE, DEFAULT_MODE, PAGE_SIZE,
                             payload_currency, product_link_count,
                             product_url, references_own_assets,
                             search_endpoint)
-from output_writer import (dedupe_by_key, finish_run, EXIT_API_ERROR,
+from output_writer import (out_prefix_problem, dedupe_by_key, finish_run, EXIT_API_ERROR,
                            SOURCE_DEFAULT)
 import page_flow
 from page_flow import MIN_CARD_MATCHES
@@ -362,6 +362,81 @@ def _chrome_ua(version: str) -> str:
             f"(KHTML, like Gecko) Chrome/{number} Safari/537.36")
 
 
+class BrowserStartError(RuntimeError):
+    """The local browser could not be started (reported, not a traceback)."""
+
+
+def _browser_start_hint(exc, chromium_path_given: bool) -> str:
+    """What to tell someone whose browser would not start.
+
+    pyppeteer downloads its OWN Chromium (r1181205) on first use, and that
+    build is x86_64: on Apple Silicon (and any machine whose architecture it
+    was not built for) it dies at launch with `Browser closed unexpectedly`
+    and a bare traceback that names neither the cause nor the way out.
+    """
+    reason = _mask_credentials(str(exc)).strip().splitlines()
+    reason = reason[0][:200] if reason else type(exc).__name__
+    if chromium_path_given:
+        return ("could not start the browser given by --chromium-path (%s). "
+                "Check that the path is a working Chrome/Chromium binary for "
+                "this machine." % reason)
+    return ("could not start pyppeteer's bundled Chromium (%s). That build is "
+            "x86_64 and does not run on Apple Silicon or other architectures; "
+            "point --chromium-path at an installed Chrome or Chromium (for "
+            "example /Applications/Google Chrome.app/Contents/MacOS/Google "
+            "Chrome, or /usr/bin/chromium), or use playwright_scraper.py."
+            % reason)
+
+
+async def _cdp_quietly(client, method, params):
+    """Send one CDP command from an event handler; a dead session is not news."""
+    try:
+        await client.send(method, params)
+    except Exception as e:  # noqa: BLE001 — the page may be closing
+        logger.debug("CDP %s failed: %s", method, type(e).__name__)
+
+
+async def _install_proxy_auth(page, username, password):
+    """Answer the PROXY's 407 challenge over CDP `Fetch`, without a password
+    on the command line.
+
+    pyppeteer's own authenticate helper is no longer usable: it is built on
+    `Network.setRequestInterception`, a method current Chromium has removed
+    ("wasn't found"), so an authenticated proxy crashed the run at once.
+    `Fetch.enable(handleAuthRequests)` is the replacement: every request is
+    paused and must be continued, and the proxy's challenge arrives as
+    `Fetch.authRequired`.
+
+    A challenge answered once and repeated for the same request means the
+    login was refused; it is cancelled rather than answered in a loop, so a
+    wrong password ends as a failed load instead of spinning.
+    """
+    client = page._client
+    answered = set()
+
+    def on_paused(event):
+        asyncio.ensure_future(_cdp_quietly(
+            client, "Fetch.continueRequest", {"requestId": event["requestId"]}))
+
+    def on_auth(event):
+        rid = event["requestId"]
+        challenge = event.get("authChallenge") or {}
+        if challenge.get("source") == "Proxy" and rid not in answered:
+            answered.add(rid)
+            response = {"response": "ProvideCredentials",
+                        "username": username, "password": password}
+        else:
+            response = {"response": "CancelAuth"}
+        asyncio.ensure_future(_cdp_quietly(
+            client, "Fetch.continueWithAuth",
+            {"requestId": rid, "authChallengeResponse": response}))
+
+    client.on("Fetch.requestPaused", on_paused)
+    client.on("Fetch.authRequired", on_auth)
+    await client.send("Fetch.enable", {"handleAuthRequests": True,
+                                       "patterns": [{"urlPattern": "*"}]})
+
+
 class _Session:
     """One pyppeteer browser + page, relaunchable onto a different exit.
 
@@ -426,8 +501,8 @@ class _Session:
         credentials = None
         if self.pool:
             exit_url = self.pool.current
-            # Credentials go through page.authenticate(), never onto the
-            # command line: --proxy-server= becomes part of the browser's
+            # Credentials are answered over CDP Fetch.authRequired
+            # (_install_proxy_auth), never put on the command line: --proxy-server= becomes part of the browser's
             # argv, readable by anything that can run `ps`.
             scrubbed, credentials = split_credentials(exit_url)
             launch_args.append(f"--proxy-server={scrubbed}")
@@ -439,11 +514,16 @@ class _Session:
         # the event loop here lives on a worker thread. Teardown is handled by
         # _Session.close() in scrape()'s finally block instead, so nothing is
         # lost — the browser is still closed on both success and failure.
-        self.browser = self.bridge.run(
-            launch(headless=self.args.headless, args=launch_args,
-                   ignoreHTTPSErrors=True, handleSIGINT=False,
-                   handleSIGTERM=False, handleSIGHUP=False, **launch_kwargs),
-            timeout=CONNECT_TIMEOUT * 2)
+        try:
+            self.browser = self.bridge.run(
+                launch(headless=self.args.headless, args=launch_args,
+                       ignoreHTTPSErrors=True, handleSIGINT=False,
+                       handleSIGTERM=False, handleSIGHUP=False,
+                       **launch_kwargs),
+                timeout=CONNECT_TIMEOUT * 2)
+        except Exception as e:  # noqa: BLE001 — see _browser_start_hint
+            raise BrowserStartError(_browser_start_hint(
+                e, bool(self.args.chromium_path))) from None
         self.page = self.bridge.run(self.browser.newPage())
         version = self.bridge.run(self.browser.version())
         self.bridge.run(self.page.setUserAgent(_chrome_ua(version)))
@@ -451,8 +531,7 @@ class _Session:
         if self.args.fingerprint:
             self._apply_fingerprint()
         if credentials:
-            self.bridge.run(self.page.authenticate(
-                {"username": credentials[0], "password": credentials[1]}))
+            self.bridge.run(_install_proxy_auth(self.page, *credentials))
         return self
 
     def _apply_fingerprint(self):
@@ -822,6 +901,11 @@ def _resolve_run_currency(session, args) -> None:
                 logger.info("Market %s prices in %s (read from %s).",
                             market or DEFAULT_LOCALE, code, handle)
                 return
+        logger.warning("The market's currency could not be read: the "
+                       "store's JSON answer carried no price_currency (a "
+                       "throttle or an error body reads as that). Rows will "
+                       "carry currency: null rather than a guessed code, and "
+                       "the run will not be reported as complete.")
     except Exception as e:                       # noqa: BLE001
         logger.warning("Could not read the market's currency (%s). Rows will "
                        "carry currency: null rather than a guessed code.",
@@ -895,6 +979,14 @@ def _resolve_collection_index(session, args) -> None:
     else:
         logger.info("Collection %r is published (%s).",
                     handle, collection.get("title") or "no title")
+def _page_stop_reason(o) -> str:
+    """Why a failed page ended the run, in the sidecar's vocabulary."""
+    if o.load_failed:
+        return {"browser_closed": "browser_closed",
+                "throttled": "throttled"}.get(o.state, "page_load_timeout")
+    return f"blocked_{o.blocked_by}"
+
+
 def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
     """Fetch and parse one page; a browser that closes under it is a failed load.
 
@@ -947,9 +1039,18 @@ def _fetch_and_parse(session, args, pool, page_num: int, url: str) -> PageOutcom
     # keeps coming back as a challenge would otherwise buy one solve per
     # rotation, which is how a run quietly turns into a bill.
     budget = page_flow.SolveBudget()
+    throttle_waits = 0
     html, state, load_failed = None, "ok", False
 
-    for block_attempt in range(block_retries + 1):
+    block_attempt = -1
+    while True:
+        # A throttle wait is NOT a block retry: it has a budget of its own
+        # (THROTTLE_WAITS). Spending the block budget on it made a run with no
+        # pool (one block retry) leave the loop before the "still throttled"
+        # branch could fire, and the page was then read as "nothing to parse".
+        block_attempt += 1
+        if block_attempt > block_retries:
+            break
         logger.info("Fetching page %d/%d: %s", page_num, args.pages, url)
         load_failed = False
         # The navigation's own Response, kept rather than discarded — see the
@@ -1004,6 +1105,31 @@ def _fetch_and_parse(session, args, pool, page_num: int, url: str) -> PageOutcom
 
         html = _snapshot(session, url) or ""
         state = page_flow.classify(html, status, page.url)
+
+        # A throttle is neither a block nor a transient fault: re-asking at
+        # once is what caused it. Wait what the edge asked for (or a backoff
+        # when it asked for nothing), out of a budget of its own.
+        if state == "throttled":
+            if throttle_waits < page_flow.THROTTLE_WAITS:
+                pause = page_flow.throttle_pause(retry_after, throttle_waits + 1)
+                throttle_waits += 1
+                logger.warning("The edge is throttling this page (HTTP %s). "
+                               "Waiting %.0fs at the SAME exit and asking "
+                               "again (%d/%d) - this is not a block and a "
+                               "different address would not help.",
+                               status, pause, throttle_waits,
+                               page_flow.THROTTLE_WAITS)
+                time.sleep(pause)
+                block_attempt -= 1
+                continue
+            logger.error("Still throttled after %d wait(s). Reporting it as a "
+                         "throttle rather than as an empty catalogue: the "
+                         "store never answered this page.",
+                         page_flow.THROTTLE_WAITS)
+            outcome.load_failed = True
+            outcome.state = "throttled"
+            outcome.final_url = page.url
+            return outcome
 
         # A JSON endpoint arrives complete, so a listing is parseable in the
         # FIRST response. The wait below is only for the state that says the
@@ -1169,8 +1295,8 @@ def _fetch_and_parse(session, args, pool, page_num: int, url: str) -> PageOutcom
             if listing.catalog_count is not None:
                 logger.info("The collection index reports products_count=%s "
                             "for %r. That is NOT a count of products the "
-                            "storefront serves — measured 472 against 180 "
-                            "and 3089 against 322 — so nothing is planned "
+                            "storefront serves — measured 1598 against 213 "
+                            "for one-pieces on 2026-12-03 — so nothing is planned "
                             "from it. It is recorded so the gap is visible.",
                             listing.catalog_count, listing.collection)
             if not listing.sort_applied:
@@ -1347,11 +1473,18 @@ def scrape(args) -> int:
 
         first = _fetch_one_page(session, args, pool, 1, target)
         outcomes.append(first)
+        if first.ok and not getattr(args, "resolved_currency", None):
+            # The first read happened before page 1, possibly through an exit
+            # page 1 then rotated away from (or at a throttled moment). The
+            # session is now on an exit that served content: ask once more
+            # instead of labelling the whole run null.
+            _resolve_run_currency(session, args)
+            for r in first.products:
+                if r.currency is None and r.price is not None:
+                    r.currency = getattr(args, "resolved_currency", None)
 
         if not first.ok:
-            stop_reason = (("browser_closed" if first.state == "browser_closed"
-                            else "page_load_timeout") if first.load_failed
-                           else f"blocked_{first.blocked_by}")
+            stop_reason = _page_stop_reason(first)
             blocked = first.blocked_by is not None
         elif first.state == "parse_failed":
             # Served, linked to products, parsed to nothing: OUR bug, and it
@@ -1399,9 +1532,7 @@ def scrape(args) -> int:
                 outcome = _fetch_one_page(session, args, pool, page_num, url)
                 outcomes.append(outcome)
                 if not outcome.ok:
-                    stop_reason = (("browser_closed" if outcome.state == "browser_closed"
-                                    else "page_load_timeout") if outcome.load_failed
-                                   else f"blocked_{outcome.blocked_by}")
+                    stop_reason = _page_stop_reason(outcome)
                     blocked = outcome.blocked_by is not None
                     break
 
@@ -1447,7 +1578,9 @@ def scrape(args) -> int:
         fullest = max((n for _, n in counts), default=0)
         thin = [(p, n) for p, n in counts
                 if fullest and n < THIN_PAGE_SHARE * fullest]
-        last_page = max((p for p, _ in counts), default=0)
+        # The last page that HELD rows is the legitimately short one; the
+        # empty page after it is only how the run learned the listing ended.
+        last_page = max((p for p, n in counts if n), default=0)
         thin = [(p, n) for p, n in thin if p != last_page]
         if thin:
             logger.warning(
@@ -1477,6 +1610,13 @@ def scrape(args) -> int:
                         collection_from_url(args.url or ""),
                         args.catalog_count)
 
+    if not all_rows:
+        # The store's own answer that the target is not published, kept
+        # distinct from an empty result (see output_writer.finish_run).
+        if args.mode == "listing" and getattr(args, "collection_known", None) is False:
+            stop_reason = "unknown_collection"
+        elif args.mode == "product" and any(o.state == "not_found" for o in outcomes):
+            stop_reason = "unknown_product"
     ok_pages = [o for o in outcomes if o.ok]
     failed_pages = [o.page_num for o in outcomes if not o.ok]
     final_url = (max(ok_pages, key=lambda o: o.page_num).final_url
@@ -1496,8 +1636,8 @@ def scrape(args) -> int:
                  "catalog_count": getattr(args, "catalog_count", None),
                  "catalog_count_note":
                      ("the collection index's products_count; NOT a count of "
-                      "products the storefront serves (measured 472 against "
-                      "180 and 3089 against 322) — nothing is planned from it"
+                      "products the storefront serves (measured 2026-12-03: "
+                      "1598 against 213 for one-pieces) — nothing is planned from it"
                       if getattr(args, "catalog_count", None) is not None
                       else None),
                  "sort_applied": product_parser.SITE_DEFAULT_SORT,
@@ -1716,12 +1856,15 @@ def parse_args():
     p.add_argument("--dump-html", default=None, metavar="PATH",
                    help="Save the exact HTML the parser is given, on success as "
                         "well as failure. Useful when the row count is right but "
-                        "a column comes back empty — see TROUBLESHOOTING.md.")
+                        "a column comes back empty. One file per fetched page: "
+                        "PATH.page1, PATH.page2, … (PATH itself only with "
+                        "--pages 1).")
     p.add_argument("--chromium-path", default=None, metavar="PATH",
                    help="Use this Chromium/Chrome binary instead of the one "
-                        "pyppeteer downloads on first run. Useful on a "
-                        "machine that already has one, or where the download "
-                        "is blocked.")
+                        "pyppeteer downloads on first run. Needed on Apple "
+                        "Silicon (the downloaded build is x86_64 and will not "
+                        "start there), and useful on a machine that already "
+                        "has one or where the download is blocked.")
     p.add_argument("--headless", action="store_true", default=True)
     p.add_argument("--headful", dest="headless", action="store_false")
     args = p.parse_args()
@@ -1743,6 +1886,9 @@ def parse_args():
     conflict = page_flow.reconcile_url_flags(args, typed_url)
     if conflict:
         p.error(conflict)
+    out_problem = out_prefix_problem(args.out)
+    if out_problem:
+        p.error(out_problem)
 
     locale = (args.locale or DEFAULT_LOCALE).strip().lower()
     if locale != DEFAULT_LOCALE and not market_is_well_formed(locale):
@@ -1816,6 +1962,7 @@ def parse_args():
                        "the output is not one row. The run status will say "
                        "single_page_mode.", args.pages)
         args.pages = 1
+    page_flow.warn_search_cap(args)
     if args.limit < 1:
         p.error("--limit must be at least 1")
     if args.limit > product_parser.MAX_PAGE_SIZE:
@@ -1844,6 +1991,9 @@ if __name__ == "__main__":
     except ProxyError as e:
         logger.error("%s", e)
         sys.exit(2)
+    except BrowserStartError as e:
+        logger.error("%s", e)
+        sys.exit(EXIT_API_ERROR)
     except Exception as e:
         # A remote browser that will not accept the connection is a REMOTE
         # API failure (exit 5), not a crash in this code (exit 1) and not bad

@@ -2913,12 +2913,9 @@ def check_the_navigation_status_reaches_the_classifier():
     evidence for it was a different bug (see CHANGELOG), and the defect was
     real anyway.
 
-    **Selenium is exempt from keeping a Response and is NOT exempt from
-    passing a status**, which is the distinction worth pinning rather than
-    papering over (pin a known limitation). `driver.get()` returns None
-    and the WebDriver protocol carries no status, so that engine binds an
-    explicit `None` and leans on the body marker instead. If it ever grows a
-    status, this check is where the exemption is written down.
+    **Selenium keeps no Response object** (`driver.get()` returns None) **but
+    reads the status from Navigation Timing** (`responseStatus`), and this
+    check pins that it still does.
 
     Reads the SOURCE rather than calling anything, because the branch that
     matters runs only against a live edge — and deliberately NOT gated behind
@@ -2937,15 +2934,14 @@ def check_the_navigation_status_reaches_the_classifier():
         tree = ast.parse(source)
 
         if module in CANNOT_READ_A_STATUS:
-            # Normalised, because a comment that wraps is still the same
-            # sentence — a check keyed on where a line happens to break is a
-            # check someone silences by reflowing a paragraph.
-            prose = re.sub(r"\s*#\s*", " ", source)
-            prose = re.sub(r"\s+", " ", prose)
-            check("%s says WHY it has no status to pass" % (module,),
-                  "exposes no response status" in prose,
-                  "the exemption has to carry its reason, or the next reader "
-                  "fixes it by inventing one")
+            # No Response object exists in the WebDriver protocol, but Chrome
+            # keeps the navigation's status in Navigation Timing; the engine
+            # must READ it (measured 2026-12-03: 200/404/407), not bind None.
+            check("%s reads the navigation status from Navigation Timing"
+                  % (module,),
+                  "responseStatus" in source and "_nav_status(" in source,
+                  "without it a 429 is invisible and a refused proxy (407, "
+                  "an empty page and no exception) reads as a store 404")
         else:
             kept = [n for n in ast.walk(tree)
                     if isinstance(n, ast.Assign) and "goto" in ast.dump(n.value)]
@@ -4321,6 +4317,570 @@ def check_a_browser_that_closes_mid_run_keeps_the_rows():
               page_flow.browser_gone(RuntimeError(text)), gone)
 
 
+# ---------------------------------------------------------------------------
+# Selenium audit fixes (2026-12-03): a 429, a refused proxy, a dead driver,
+# currency and unknown targets, driven through the engine's real scrape()
+# over a scripted driver.
+# ---------------------------------------------------------------------------
+class _SelDriver:
+    """A chromedriver stand-in. `plan(nav, url)` returns (status, body) for
+    navigation `nav` (1-based) or raises what the real driver raises."""
+
+    def __init__(self, plan):
+        self.plan, self.navs, self.gets = plan, 0, 0
+        self.status, self.body, self.url = None, "", ""
+
+    def get(self, url):
+        self.gets += 1
+        self.navs += 1
+        self.url = url
+        self.status, self.body = self.plan(self.navs, url)
+
+    @property
+    def page_source(self):
+        return self.body
+
+    @property
+    def current_url(self):
+        return self.url
+
+    def execute_script(self, js, *a):
+        if "responseStatus" in js:
+            return self.status
+        if "innerText" in js:
+            return self.body
+        return None
+
+    def find_elements(self, *a):
+        return []
+
+    def save_screenshot(self, *a):
+        return True
+
+
+def _sel_scrape(tmp, plan, pages=2, argv_extra=(), resolver="skip",
+                index="skip", url=None):
+    """The Selenium engine's real scrape() over `plan`. Returns
+    (rc or 'raised ...', rows written, sidecar, driver, sleeps, args)."""
+    mod = _load_engine_stubbed("selenium_scraper")
+    out = os.path.join(tmp, "out")
+    argv = sys.argv
+    sys.argv = ["selenium_scraper", "--url", url or LISTING_URL, "--out", out,
+                "--pages", str(pages), "--retry-delay", "0", "--delay", "0",
+                "--format", "json"] + list(argv_extra)
+    try:
+        args = mod.parse_args()
+    finally:
+        sys.argv = argv
+    driver = _SelDriver(plan)
+
+    class Session:
+        def __init__(self, *a, **k):
+            self.driver, self.pool = driver, None
+
+        def open(self):
+            return self
+
+        def relaunch(self):
+            pass
+
+        def close(self):
+            pass
+
+    mod._Session = Session
+    mod.handle_captcha_if_present = lambda *a, **k: False
+    def usd(session, a):
+        a.resolved_currency, a.currency_source = "USD", "price_currency"
+    if resolver == "skip":
+        mod._resolve_run_currency = usd
+    elif resolver != "real":
+        mod._resolve_run_currency = resolver
+    if index == "skip":
+        mod._resolve_collection_index = lambda *a, **k: None
+    elif index != "real":
+        mod._resolve_collection_index = index
+    sleeps = []
+    fake_time = types.ModuleType("time")
+    fake_time.__dict__.update(time.__dict__)
+    fake_time.sleep = lambda s: sleeps.append(s)
+    mod.time = fake_time
+    import logging as _logging
+    _logging.disable(_logging.CRITICAL)
+    try:
+        with redirect_stdout(io.StringIO()):
+            rc = mod.scrape(args)
+    except Exception as e:  # noqa: BLE001 — the point is whether it raises
+        rc = "raised %s: %s" % (type(e).__name__, e)
+    finally:
+        _logging.disable(_logging.NOTSET)
+    rows, meta = None, None
+    if os.path.exists(out + ".json"):
+        with open(out + ".json", encoding="utf-8") as f:
+            rows = len(json.load(f))
+    if os.path.exists(out + ".meta.json"):
+        with open(out + ".meta.json", encoding="utf-8") as f:
+            meta = json.load(f)
+    return rc, rows, meta, driver, sleeps, args, mod
+
+
+def check_selenium_reads_a_429_and_never_calls_it_the_end():
+    """HTTP 429 used to be invisible to Selenium: the page went on as
+    'nothing to parse', the listing 'ended' and the run reported complete
+    with 50 rows of 150. Chrome keeps the status in Navigation Timing."""
+    import tempfile as _tempfile
+    want = len(_rows())
+
+    def forever(n, url):
+        return (200, LISTING_US) if n == 1 else (429, "local_rate_limited")
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, drv, sleeps, _, _m = _sel_scrape(tmp, forever)
+    equal("selenium: a page that stays 429 exits 6", rc, 6)
+    equal("selenium: ...with the earlier page's rows written", rows, want)
+    check("selenium: ...stop_reason throttled, page 2 failed, not complete",
+          bool(meta) and meta.get("stop_reason") == "throttled"
+          and meta.get("pages_failed") == [2]
+          and meta.get("status") == "partial",
+          meta and {k: meta.get(k) for k in ("stop_reason", "pages_failed",
+                                             "status")})
+    import page_flow
+    equal("selenium: it waited the throttle budget, not --retries",
+          len(sleeps), page_flow.THROTTLE_WAITS)
+
+    def clears(n, url):
+        return (429, "local_rate_limited") if n == 2 else (200, LISTING_US)
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, drv, sleeps, _, _m = _sel_scrape(tmp, clears)
+    check("selenium: a 429 that clears after one wait is waited out",
+          rc == 0 and len(sleeps) == 1 and rows == want, (rc, sleeps, rows))
+
+    def first(n, url):
+        return (429, "local_rate_limited")
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, *_ = _sel_scrape(tmp, first)
+    check("selenium: 429 on page 1 exits 5 and writes nothing",
+          rc == 5 and rows is None and meta is None, (rc, rows, meta))
+
+
+def check_selenium_reports_a_refused_proxy_not_a_missing_collection():
+    """A proxy that answers 407 shows Chrome an EMPTY page and raises
+    nothing (reproduced 2026-12-03 with a local 407 proxy). That read as a
+    404, so the run said 'the store does not publish this collection'."""
+    import tempfile as _tempfile
+
+    def refused(n, url):
+        return (407, "")
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, drv, _, args, mod = _sel_scrape(
+            tmp, refused, pages=1, resolver="real", index="real")
+    equal("selenium: a 407 on every fetch exits 5", rc, 5)
+    check("selenium: ...writes nothing", rows is None and meta is None,
+          (rows, meta))
+    check("selenium: ...and never decides the collection is unpublished",
+          getattr(args, "collection_known", None) is not False,
+          getattr(args, "collection_known", None))
+
+    # The collection check itself: only a real 404 says 'not published'.
+    for status, body, want in ((404, '{"status":404}', False),
+                               (407, "", None),
+                               (429, "local_rate_limited", None)):
+        mod = _load_engine_stubbed("selenium_scraper")
+        a = types.SimpleNamespace(mode="listing", url=LISTING_URL,
+                                  locale=None, collection_known=None,
+                                  catalog_count=None)
+        s = types.SimpleNamespace(driver=_SelDriver(lambda n, u: (status, body)))
+        import logging as _logging
+        _logging.disable(_logging.CRITICAL)
+        try:
+            mod._resolve_collection_index(s, a)
+        finally:
+            _logging.disable(_logging.NOTSET)
+        equal("selenium: collection answered %s -> collection_known %r"
+              % (status, want), a.collection_known, want)
+
+
+def check_selenium_survives_a_dead_browser_or_driver():
+    """Chrome killed: InvalidSessionIdException. Chrome AND chromedriver
+    killed: urllib3 MaxRetryError, which escaped as exit 1 with every row
+    lost. Both now end exit 6 with the rows, stop_reason browser_closed, and
+    without three futile load attempts."""
+    import tempfile as _tempfile
+    want = len(_rows())
+    for label, make in (
+            ("Chrome killed", lambda mod: type(
+                "InvalidSessionIdException", (mod.WebDriverException,), {})(
+                "Message: invalid session id: session deleted as the "
+                "browser has closed the connection")),
+            ("chromedriver killed", lambda mod: type(
+                "MaxRetryError", (Exception,), {})(
+                "HTTPConnectionPool(host='localhost', port=1): Max retries "
+                "exceeded with url: /session/x/url (Connection refused)"))):
+        holder = {}
+
+        def plan(n, url, holder=holder, make=make, label=label):
+            if n >= 2:
+                raise holder["exc"]
+            return (200, LISTING_US)
+        # The engine matches by class NAME, so any class called that works.
+        holder["exc"] = make(types.SimpleNamespace(
+            WebDriverException=Exception))
+        with _tempfile.TemporaryDirectory() as tmp:
+            rc, rows, meta, drv, _, _, _m = _sel_scrape(tmp, plan)
+        equal("selenium (%s): exit 6" % label, rc, 6)
+        equal("selenium (%s): page 1's rows are written" % label, rows, want)
+        check("selenium (%s): browser_closed, page 2 failed" % label,
+              bool(meta) and meta.get("stop_reason") == "browser_closed"
+              and meta.get("pages_failed") == [2],
+              meta and {k: meta.get(k) for k in ("stop_reason",
+                                                 "pages_failed")})
+        equal("selenium (%s): one attempt at the dead browser, not three"
+              % label, drv.gets, 2)
+
+    def dead_on_one(n, url):
+        raise type("InvalidSessionIdException", (Exception,), {})(
+            "invalid session id")
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, *_ = _sel_scrape(tmp, dead_on_one)
+    check("selenium: a browser dead on page 1 exits 5, writes nothing",
+          rc == 5 and rows is None and meta is None, (rc, rows, meta))
+
+
+def check_selenium_asks_for_the_currency_again_after_page_one():
+    """The currency is read once, before page 1. Through a dead first exit
+    (or on a throttled moment) it stayed None for the whole run: 201 rows
+    with currency null, status complete, exit 0."""
+    import tempfile as _tempfile
+    want = len(_rows())
+    calls = []
+
+    def resolver(session, args):
+        calls.append(1)
+        if len(calls) >= 2:
+            args.resolved_currency, args.currency_source = "USD", "price_currency"
+
+    def plan(n, url):
+        return (200, LISTING_US) if n == 1 else (200, '{"products": []}')
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, *_ = _sel_scrape(tmp, plan, resolver=resolver)
+    check("selenium: an unresolved currency is asked for again after page 1",
+          len(calls) == 2 and rc == 0 and rows == want
+          and meta.get("currency") == "USD", (calls, rc, meta))
+
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, *_ = _sel_scrape(tmp, plan, resolver=lambda s, a: None)
+    check("selenium: a currency that never resolves is NOT a complete run",
+          rc == 6 and meta and meta.get("status") == "partial"
+          and meta.get("stop_reason") == "currency_unresolved",
+          (rc, meta and {k: meta.get(k) for k in ("status", "stop_reason")}))
+
+
+def check_selenium_unknown_collection_is_not_an_empty_result():
+    import tempfile as _tempfile
+
+    def index(session, args):
+        args.collection_known = False
+
+    def plan(n, url):
+        return (200, '{"products": []}')
+    for extra in ((), ("--allow-empty",)):
+        with _tempfile.TemporaryDirectory() as tmp:
+            rc, rows, meta, *_ = _sel_scrape(tmp, plan, pages=1,
+                                             index=index, argv_extra=extra)
+        check("selenium: an unpublished collection exits 5, writes nothing "
+              "(%s)" % (" ".join(extra) or "no flag"),
+              rc == 5 and rows is None and meta is None, (rc, rows, meta))
+
+
+def check_selenium_out_directory_and_dump_help():
+    from contextlib import redirect_stderr
+    mod = _load_engine_stubbed("selenium_scraper")
+    argv = sys.argv
+    sys.argv = ["selenium_scraper", "--url", LISTING_URL, "--out",
+                "/nonexistent-dir-xyz/out"]
+    code = None
+    try:
+        with redirect_stderr(io.StringIO()):
+            mod.parse_args()
+    except SystemExit as e:
+        code = e.code
+    finally:
+        sys.argv = argv
+    equal("selenium: --out into a missing directory is a usage error (2)",
+          code, 2)
+    src = open(os.path.join(HERE, "selenium_scraper.py"),
+               encoding="utf-8").read()
+    check("selenium: --dump-html help names no file that does not exist",
+          "TROUBLESHOOTING.md" not in src)
+
+
+# ---------------------------------------------------------------------------
+# pyppeteer audit fixes (2026-12-03): 429, currency, unknown target, proxy
+# login over CDP Fetch, and a browser that will not start.
+# ---------------------------------------------------------------------------
+class _ThrottlePage:
+    """Serves LISTING_US for `good_navs` navigations, then HTTP 429."""
+
+    def __init__(self, good_navs, retry_after="7", body=None):
+        self.good, self.navs, self.url = good_navs, 0, ""
+        self.retry_after, self.fixed_body = retry_after, body
+        self.status, self.body = 200, ""
+
+    def goto(self, url, *a, **k):
+        self.navs += 1
+        self.url = url
+        if self.fixed_body is not None:
+            self.status, self.body = 200, self.fixed_body
+        elif self.navs <= self.good:
+            self.status, self.body = 200, LISTING_US
+        else:
+            self.status, self.body = 429, "local_rate_limited"
+        return types.SimpleNamespace(
+            status=self.status,
+            headers=({"retry-after": self.retry_after}
+                     if self.status == 429 else {}))
+
+
+def _pyppeteer_scrape_with(tmp, page, pages=2, resolver=None, index=None):
+    """pyppeteer's real scrape() over `page`. Returns (rc, rows, meta,
+    sleeps, resolver_calls)."""
+    mod = _load_engine_stubbed("puppeteer_scraper")
+    out = os.path.join(tmp, "out")
+    argv = sys.argv
+    sys.argv = ["puppeteer_scraper", "--url", LISTING_URL, "--out", out,
+                "--pages", str(pages), "--retry-delay", "0", "--delay", "0",
+                "--format", "json"]
+    try:
+        args = mod.parse_args()
+    finally:
+        sys.argv = argv
+
+    class Session:
+        def __init__(self, *a, **k):
+            self.page, self.pool = page, None
+            self.bridge = types.SimpleNamespace(run=lambda x, *a, **k: x,
+                                                close=lambda: None)
+            self.browser = None
+
+        def open(self):
+            return self
+
+        def relaunch(self):
+            pass
+
+        def close(self):
+            pass
+
+    sleeps, resolver_calls = [], []
+    mod._Session = Session
+    mod._AsyncBridge = lambda: Session().bridge
+    mod._snapshot = lambda session, url: page.body
+    mod.handle_captcha_if_present = lambda *a, **k: False
+
+    def fake_resolver(session, a):
+        resolver_calls.append(1)
+        (resolver or (lambda s, a, n: None))(session, a, len(resolver_calls))
+    mod._resolve_run_currency = fake_resolver
+    mod._resolve_collection_index = index or (lambda *a, **k: None)
+    fake_time = types.ModuleType("time")
+    fake_time.__dict__.update(time.__dict__)
+    fake_time.sleep = lambda s: sleeps.append(s)
+    mod.time = fake_time
+    import logging as _logging
+    _logging.disable(_logging.CRITICAL)
+    try:
+        with redirect_stdout(io.StringIO()):
+            rc = mod.scrape(args)
+    except Exception as e:  # noqa: BLE001 — the point is whether it raises
+        rc = "raised %s: %s" % (type(e).__name__, e)
+    finally:
+        _logging.disable(_logging.NOTSET)
+    rows, meta = None, None
+    if os.path.exists(out + ".json"):
+        with open(out + ".json", encoding="utf-8") as f:
+            rows = len(json.load(f))
+    if os.path.exists(out + ".meta.json"):
+        with open(out + ".meta.json", encoding="utf-8") as f:
+            meta = json.load(f)
+    return rc, rows, meta, sleeps, len(resolver_calls)
+
+
+def check_pyppeteer_429_is_a_failed_page_not_an_empty_one():
+    """HTTP 429 used to cost one 2 s retry, then read as "nothing to parse":
+    page 2 became "the end of the listing" (50 rows of 150, complete, exit
+    0), and a page-1 429 silently dropped page 1. Now the edge's Retry-After
+    is honoured out of a budget of its own, and a page still throttled after
+    it is a FAILED page: exit 6 with the earlier rows (stop_reason
+    throttled), or exit 5 when it was page 1."""
+    import tempfile as _tempfile
+    import page_flow
+    want = len(_rows())
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, sleeps, _ = _pyppeteer_scrape_with(
+            tmp, _ThrottlePage(good_navs=1), pages=2)
+    equal("pyppeteer: a page that stays throttled exits 6", rc, 6)
+    equal("pyppeteer: ...with the earlier page's rows written", rows, want)
+    check("pyppeteer: ...page 2 failed, stop_reason throttled, not complete",
+          bool(meta) and meta.get("pages_failed") == [2]
+          and meta.get("stop_reason") == "throttled"
+          and meta.get("status") == "partial",
+          meta and {k: meta.get(k) for k in ("pages_failed", "stop_reason",
+                                             "status")})
+    check("pyppeteer: the first wait is the Retry-After the edge asked for "
+          "(7 s), one per THROTTLE_WAITS, not a fixed 2 s",
+          sleeps[:1] == [7.0] and len(sleeps) == page_flow.THROTTLE_WAITS,
+          sleeps)
+    with _tempfile.TemporaryDirectory() as tmp:
+        page = _ThrottlePage(good_navs=0)
+        rc, rows, meta, _, _ = _pyppeteer_scrape_with(tmp, page, pages=2)
+    equal("pyppeteer: a throttled page 1 exits 5", rc, 5)
+    check("pyppeteer: ...and writes nothing", rows is None and meta is None,
+          (rows, meta))
+    equal("pyppeteer: page 1 was asked for once plus one re-ask per wait",
+          page.navs, 1 + page_flow.THROTTLE_WAITS)
+    # A throttle that clears is simply waited out.
+    class Clears(_ThrottlePage):
+        def goto(self, url, *a, **k):
+            r = super().goto(url, *a, **k)
+            if self.navs >= 2:
+                self.good = 99
+            return r
+    def usd(session, args, call):
+        args.resolved_currency, args.currency_source = "USD", "price_currency"
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, sleeps, _ = _pyppeteer_scrape_with(
+            tmp, Clears(good_navs=0), pages=1, resolver=usd)
+    check("pyppeteer: a throttle that clears after one wait ends complete",
+          rc == 0 and rows == want and meta["status"] == "complete",
+          (rc, rows, meta and meta.get("status")))
+    mod = _load_engine_stubbed("puppeteer_scraper")
+    for state, reason in (("throttled", "throttled"),
+                          ("browser_closed", "browser_closed"),
+                          ("ok", "page_load_timeout")):
+        o = mod.PageOutcome(page_num=2, url="u", load_failed=True, state=state)
+        equal("pyppeteer: stop reason for a failed %s page" % state,
+              mod._page_stop_reason(o), reason)
+
+
+def check_pyppeteer_currency_is_asked_again_and_never_silent():
+    """The market's currency was read once, before page 1; one throttled
+    answer or a dead first exit left every row `currency: null` with
+    status complete. It is asked again once page 1 has been served, and a
+    run that still has no currency is reported partial."""
+    import tempfile as _tempfile
+
+    def late(session, args, call):
+        if call == 2:
+            args.resolved_currency, args.currency_source = "USD", "price_currency"
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, _, calls = _pyppeteer_scrape_with(
+            tmp, _ThrottlePage(good_navs=9), pages=1, resolver=late)
+        with open(os.path.join(tmp, "out.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    check("pyppeteer: an unresolved currency is asked for again after page 1",
+          calls == 2, calls)
+    check("pyppeteer: ...and the page-1 rows carry it, so the run is complete",
+          rc == 0 and meta["status"] == "complete"
+          and meta.get("currency") == "USD"
+          and all(r["currency"] == "USD" for r in data),
+          (rc, meta and meta.get("status"), meta and meta.get("currency")))
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, _, calls = _pyppeteer_scrape_with(
+            tmp, _ThrottlePage(good_navs=9), pages=1)
+    check("pyppeteer: a currency that is never read is NOT a complete run",
+          rc == 6 and meta["status"] == "partial"
+          and meta["stop_reason"] == "currency_unresolved",
+          (rc, meta and {k: meta.get(k) for k in ("status", "stop_reason")}))
+
+
+def check_pyppeteer_unknown_collection_is_reported():
+    """A mistyped collection handle answers HTTP 200 with an empty list; the
+    run must say `unknown_collection` (exit 5, nothing written) rather than
+    an empty result with an --allow-empty hint."""
+    import tempfile as _tempfile
+
+    def missing(session, args):
+        args.collection_known = False
+    with _tempfile.TemporaryDirectory() as tmp:
+        rc, rows, meta, _, _ = _pyppeteer_scrape_with(
+            tmp, _ThrottlePage(good_navs=0, body='{"products": []}'),
+            pages=1, index=missing)
+    check("pyppeteer: an unpublished collection exits 5 and writes nothing",
+          rc == 5 and rows is None and meta is None, (rc, rows, meta))
+
+
+class _FakeCdp:
+    """The page's CDP session: records commands, lets a test fire events."""
+
+    def __init__(self):
+        self.sent, self.handlers = [], {}
+
+    def on(self, name, fn):
+        self.handlers[name] = fn
+
+    def send(self, method, params=None):
+        import asyncio as _asyncio
+        self.sent.append((method, params))
+        fut = _asyncio.get_event_loop().create_future()
+        fut.set_result({})
+        return fut
+
+
+def check_pyppeteer_proxy_login_is_answered_over_cdp_fetch():
+    """`page.authenticate` needs `Network.setRequestInterception`, which
+    current Chromium no longer has, so any proxy WITH a login crashed the run
+    at once. The login is now answered through Fetch.authRequired, every
+    paused request is continued, and a refused login is cancelled instead of
+    being answered again."""
+    import asyncio as _asyncio
+    mod = _load_engine_stubbed("puppeteer_scraper")
+    client = _FakeCdp()
+    page = types.SimpleNamespace(_client=client)
+
+    async def go():
+        await mod._install_proxy_auth(page, "user", "pw")
+        client.handlers["Fetch.requestPaused"]({"requestId": "r1"})
+        client.handlers["Fetch.authRequired"]({
+            "requestId": "r1", "authChallenge": {"source": "Proxy"}})
+        client.handlers["Fetch.authRequired"]({
+            "requestId": "r1", "authChallenge": {"source": "Proxy"}})
+        client.handlers["Fetch.authRequired"]({
+            "requestId": "r2", "authChallenge": {"source": "Server"}})
+        await _asyncio.sleep(0.05)
+    loop = _asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(go())
+    finally:
+        loop.close()
+    sent = client.sent
+    equal("pyppeteer: Fetch is enabled with auth handling",
+          sent[0], ("Fetch.enable", {"handleAuthRequests": True,
+                                     "patterns": [{"urlPattern": "*"}]}))
+    check("pyppeteer: a paused request is continued",
+          ("Fetch.continueRequest", {"requestId": "r1"}) in sent, sent)
+    auths = [p["authChallengeResponse"]["response"] for m, p in sent
+             if m == "Fetch.continueWithAuth"]
+    equal("pyppeteer: the proxy challenge is answered once, then cancelled; "
+          "a non-proxy challenge is never given the proxy login",
+          auths, ["ProvideCredentials", "CancelAuth", "CancelAuth"])
+    src = open(os.path.join(HERE, "puppeteer_scraper.py"),
+               encoding="utf-8").read()
+    check("pyppeteer: page.authenticate is no longer called",
+          ".authenticate(" not in src)
+
+
+def check_pyppeteer_browser_that_will_not_start_says_what_to_do():
+    """pyppeteer's own Chromium is x86_64; on Apple Silicon it died with a
+    bare 'Browser closed unexpectedly' traceback and exit 1."""
+    mod = _load_engine_stubbed("puppeteer_scraper")
+    hint = mod._browser_start_hint(
+        RuntimeError("Browser closed unexpectedly:\n"), False)
+    check("pyppeteer: the start failure names --chromium-path and the "
+          "architecture", "--chromium-path" in hint and "x86_64" in hint,
+          hint)
+    check("pyppeteer: an explicit --chromium-path that fails says to check it",
+          "given by --chromium-path" in mod._browser_start_hint(
+              RuntimeError("x"), True))
+
+
 def check_solve_budget_covers_every_call_site():
     """One paid solve per page, however many attempts and exits it takes.
 
@@ -4639,6 +5199,350 @@ def check_no_private_citations_in_shipped_files():
                 check("%s carries no bare section reference" % rel, False,
                       text[max(0, m.start() - 40):m.end() + 20])
     check("private-citation scan read files", scanned > 10, scanned)
+
+
+# ---------------------------------------------------------------------------
+# scraper_api_client.py audit fixes (2026-11-26 report: bugs 2, 3, 8, 12, 22)
+# ---------------------------------------------------------------------------
+def _sac_args(sac, tmp, **over):
+    ns = dict(key="k" * 8, url=LISTING_URL, mode="listing", category=None,
+              format="json", out=os.path.join(tmp, "o"), timeout=60,
+              cdp_url=None, wait_text=None, wait_element=None,
+              wait_state=None, allow_empty=False, retries=1, retry_delay=0,
+              dump_html=None)
+    ns.update(over)
+    return types.SimpleNamespace(**ns)
+
+
+class _SacResp:
+    def __init__(self, status=200, body=None, text="", headers=None):
+        self.status_code, self.headers, self.text = status, headers or {}, text
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+def _sac_ok(body, code=200):
+    return _SacResp(200, {"status": "success", "http_code": code,
+                          "headers": {}, "body": body})
+
+
+def _sac_run(sac, responses, runner, **over):
+    """Run `runner(args)` with requests.post/time.sleep stubbed; returns
+    (result, calls). `responses` is consumed in order; the last one repeats."""
+    calls = []
+    real_post, real_sleep = sac.requests.post, sac.time.sleep
+
+    def post(url, **kw):
+        calls.append(kw.get("json", {}).get("url"))
+        i = min(len(calls) - 1, len(responses) - 1)
+        return responses[i]
+    sac.requests.post, sac.time.sleep = post, lambda *_: None
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = _sac_args(sac, tmp, **over)
+            try:
+                result = runner(args)
+            except BaseException as e:  # noqa: BLE001 — returned for checks
+                result = e
+            meta = None
+            mp = args.out + ".meta.json"
+            if os.path.exists(mp):
+                with open(mp) as f:
+                    meta = json.load(f)
+            rows = None
+            if os.path.exists(args.out + ".json"):
+                with open(args.out + ".json") as f:
+                    rows = json.load(f)
+        return result, calls, meta, rows
+    finally:
+        sac.requests.post, sac.time.sleep = real_post, real_sleep
+
+
+def check_zz_scraper_api_audit_fixes():
+    try:
+        import scraper_api_client as sac
+    except ImportError as e:
+        skip("scraper_api_client", "not importable (%s)" % e)
+        return
+
+    # Bug 2: the mode default is a mode the client accepts, and the run
+    # writes the same row/meta shape as the browser engines.
+    old_argv = sys.argv
+    try:
+        sys.argv = ["x", "--url", LISTING_URL, "--key", "k" * 8]
+        equal("scraper_api: default --mode is listing",
+              sac.parse_args().mode, "listing")
+    finally:
+        sys.argv = old_argv
+
+    verify = ('<!doctype html><html><head><title>Verify your browser</title>'
+              '<link href="https://cdn.shopify.com/s/files/x.css"></head>'
+              '<body>Quick security check</body></html>')
+    product_doc = json.dumps({"product": {"handle": "h", "variants": [
+        {"price": "1.00", "price_currency": "USD"}]}})
+    listing = LISTING_US
+
+    rc, calls, meta, rows = _sac_run(
+        sac, [_sac_ok(listing), _sac_ok(product_doc)],
+        lambda a: sac._run_once(a))
+    check("scraper_api listing: exit 0", rc == 0, rc)
+    check("scraper_api listing: rows carry mode=listing, collection, currency",
+          bool(rows) and all(r["mode"] == "listing"
+                             and r["collection"] == "one-pieces"
+                             and r["currency"] == "USD" for r in rows),
+          rows and rows[0])
+    check("scraper_api listing: writes <out>.meta.json with the currency",
+          bool(meta) and meta["currency"] == "USD"
+          and meta["mode"] == "listing" and meta["status"] == "complete",
+          meta)
+    check("scraper_api listing: currency read from the product document",
+          len(calls) == 2 and calls[1].endswith("/products/%s.json"
+              % rows[0]["handle"]), calls)
+
+    # Bug 3: Shopify's "Verify your browser" page (HTTP 403) is a block:
+    # exit 3 and retried, never "0 products" / exit 4.
+    rc, calls, meta, rows = _sac_run(
+        sac, [_sac_ok(verify, 403)], lambda a: sac.main_with(a)
+        if hasattr(sac, "main_with") else _sac_main(sac, a))
+    check("scraper_api: Verify-your-browser 403 is exit 3, not 4", rc == 3, rc)
+    check("scraper_api: it is retried (--retries 1 -> 2 tasks)",
+          len(calls) == 2, calls)
+    check("scraper_api: a block writes no output", rows is None, rows)
+
+    # Bug 22: the API's own 503 is retried, bounded, and not exit 5 at once.
+    busy = _SacResp(503, text='{"error":"Service overloaded"}')
+    rc, calls, meta, rows = _sac_run(
+        sac, [busy, busy, _sac_ok(listing), _sac_ok(product_doc)],
+        lambda a: sac._run_once(a))
+    check("scraper_api: two 503s then success -> exit 0 after retries",
+          rc == 0 and len(calls) == 4, (rc, calls))
+    rc, calls, meta, rows = _sac_run(sac, [busy], lambda a: sac._run_once(a))
+    check("scraper_api: persistent 503 stops after the bounded retries, "
+          "exit 5", rc == sac.EXIT_API_ERROR
+          and len(calls) == sac.API_BUSY_RETRIES + 1, (rc, calls))
+    unbilled = _SacResp(422, text="bad cdpurl")
+    rc, calls, _, _ = _sac_run(sac, [unbilled], lambda a: sac._run_once(a))
+    check("scraper_api: a 422 is NOT retried", len(calls) == 1, calls)
+
+    # Bug 8: a foreign host is refused before any API call, exit 2.
+    posted = []
+    real_post = sac.requests.post
+    sac.requests.post = lambda *a, **k: posted.append(1)
+    old_argv = sys.argv
+    try:
+        sys.argv = ["x", "--url", "https://example.com/collections/x",
+                    "--key", "k" * 8]
+        try:
+            sac.parse_args()
+            code = None
+        except SystemExit as e:
+            code = e.code
+    finally:
+        sys.argv = old_argv
+        sac.requests.post = real_post
+    check("scraper_api: a foreign host is exit 2 with no API call",
+          code == 2 and not posted, (code, posted))
+
+    # Bug 12 (client half): an explicit empty --cdp-url beats the env value.
+    old_env = os.environ.get("ANDIESWIM_CDP_ENDPOINT")
+    os.environ["ANDIESWIM_CDP_ENDPOINT"] = "ws://cdp.example.org:9222"
+    try:
+        sys.argv = ["x", "--url", LISTING_URL, "--key", "k" * 8,
+                    "--cdp-url", ""]
+        cleared = sac.parse_args().cdp_url
+        sys.argv = ["x", "--url", LISTING_URL, "--key", "k" * 8]
+        filled = sac.parse_args().cdp_url
+    finally:
+        sys.argv = old_argv
+        if old_env is None:
+            os.environ.pop("ANDIESWIM_CDP_ENDPOINT", None)
+        else:
+            os.environ["ANDIESWIM_CDP_ENDPOINT"] = old_env
+    check("scraper_api: --cdp-url '' disables the env CDP endpoint",
+          cleared is None, cleared)
+    check("scraper_api: without the flag the env endpoint still applies",
+          filled == "ws://cdp.example.org:9222", filled)
+
+
+def _sac_main(sac, args):
+    """sac.main() with an already-built args namespace (parse_args stubbed)."""
+    real = sac.parse_args
+    sac.parse_args = lambda: args
+    try:
+        return sac.main()
+    finally:
+        sac.parse_args = real
+
+
+# ---------------------------------------------------------------------------
+# Shared audit fixes (2026-12-03): currency_unresolved, unknown_collection,
+# usage errors, env precedence, diff_runs input handling, 429 in Playwright.
+# ---------------------------------------------------------------------------
+def check_zy_shared_audit_fixes():
+    import tempfile as _tf
+    import output_writer as ow
+    from product_parser import parse_products
+    import io as _io
+
+    def run(rows, **kw):
+        with _tf.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "o")
+            with redirect_stdout(_io.StringIO()):
+                rc = ow.finish_run(rows, out, "json", kw.pop("allow_empty", False),
+                                   blocked=False, pages_requested=1,
+                                   pages_completed=1, start_url="u",
+                                   final_url="u", **kw)
+            meta = None
+            if os.path.exists(out + ".meta.json"):
+                meta = json.load(open(out + ".meta.json"))
+            return rc, os.path.exists(out + ".json"), meta
+
+    labelled = parse_products(LISTING_US, LISTING_URL, currency="USD")
+    bare = parse_products(LISTING_US, LISTING_URL)
+    check("fixture has priced rows", any(r.price is not None for r in bare))
+    rc, wrote, meta = run(labelled, stop_reason="completed")
+    equal("labelled rows: exit 0", rc, 0)
+    rc, wrote, meta = run(bare, stop_reason="completed",
+                          extra={"currency": None})
+    equal("priced rows with no currency exit 6", rc, 6)
+    check("...and the sidecar says partial / currency_unresolved",
+          meta and meta["status"] == "partial"
+          and meta["stop_reason"] == "currency_unresolved", meta)
+    rc, wrote, meta = run(labelled, stop_reason="single_page_mode",
+                          extra=None)
+    equal("the sidecar currency is taken from the rows when no extra",
+          meta and meta.get("currency"), "USD")
+    for reason, what in (("unknown_collection", "collection"),
+                         ("unknown_product", "product")):
+        rc, wrote, meta = run([], stop_reason=reason, allow_empty=True)
+        check("%s: exit 5, nothing written even with --allow-empty" % reason,
+              rc == 5 and not wrote and meta is None, (rc, wrote, meta))
+
+    # --out into a directory that is not there
+    check("a missing --out directory is a usage problem",
+          ow.out_prefix_problem("/nonexistent-dir-xyz/out") is not None)
+    check("a writable --out directory is not",
+          ow.out_prefix_problem(os.path.join(tempfile.gettempdir(), "x")) is None)
+
+    # env precedence: an explicit empty flag beats .env
+    import env_config
+    saved = os.environ.get("ANDIESWIM_PROXY")
+    os.environ["ANDIESWIM_PROXY"] = "http://u:p@h.example:1"
+    try:
+        ns = argparse.Namespace(proxy="", cdp_endpoint=None, twocaptcha_key=None,
+                                url=None)
+        env_config.apply(ns, quiet=True)
+        equal("--proxy '' is not refilled from the environment", ns.proxy, "")
+        ns = argparse.Namespace(proxy=None, cdp_endpoint=None,
+                                twocaptcha_key=None, url=None)
+        env_config.apply(ns, quiet=True)
+        equal("an unset --proxy still is", ns.proxy, "http://u:p@h.example:1")
+    finally:
+        if saved is None:
+            os.environ.pop("ANDIESWIM_PROXY", None)
+        else:
+            os.environ["ANDIESWIM_PROXY"] = saved
+
+    # a missing proxy file is ProxyError (exit 2), not FileNotFoundError
+    import proxy_pool
+    try:
+        proxy_pool.load_proxy_file("/nonexistent-proxies.txt")
+        check("a missing --proxy-file raises ProxyError", False)
+    except proxy_pool.ProxyError as e:
+        check("a missing --proxy-file raises ProxyError", True)
+    except Exception as e:  # noqa: BLE001
+        check("a missing --proxy-file raises ProxyError", False, repr(e))
+
+    # URL / locale reconciliation
+    import page_flow
+    def rec(url, locale):
+        ns = argparse.Namespace(url=url, locale=locale, query=None, category=None)
+        return page_flow.reconcile_url_flags(ns, url), ns.url
+    msg, url = rec("https://andieswim.com/en-us/collections/one-pieces", None)
+    check("/en-us/ is rewritten to the bare path",
+          msg is None and url == "https://andieswim.com/collections/one-pieces",
+          (msg, url))
+    msg, _ = rec("https://andieswim.com/collections/one-pieces", "en-gb")
+    check("a bare URL against --locale en-gb says the URL is the US store",
+          msg and "no market prefix" in msg, msg)
+    msg, _ = rec("https://andieswim.com/collections/one-pieces", "xx-yy")
+    check("a malformed --locale says it is not a market",
+          msg and "not a market prefix" in msg and "carries" not in msg, msg)
+    msg, _ = rec("https://andieswim.com/en-gb/collections/one-pieces", "en-gb")
+    check("agreeing URL and --locale are accepted", msg is None, msg)
+
+    # diff_runs input handling
+    import diff_runs
+    with _tf.TemporaryDirectory() as tmp:
+        bad = os.path.join(tmp, "bad.json")
+        good = os.path.join(tmp, "good.json")
+        open(bad, "w").write('{"a": 1}')
+        open(good, "w").write('[{"sku": "1"}]')
+        try:
+            diff_runs._load(bad)
+            check("diff_runs refuses a JSON object", False)
+        except ValueError:
+            check("diff_runs refuses a JSON object", True)
+        argv = sys.argv
+        sys.argv = ["diff_runs.py", "--old", bad, "--new", good]
+        try:
+            with redirect_stdout(_io.StringIO()):
+                rc = diff_runs.main()
+        finally:
+            sys.argv = argv
+        equal("diff_runs exits 2, no traceback, on a non-list input", rc, 2)
+
+    # search cap warning
+    import logging as _lg
+    seen = []
+    class H(_lg.Handler):
+        def emit(self, r):
+            seen.append(r.getMessage())
+    h = H(); page_flow.log.addHandler(h)
+    try:
+        page_flow.warn_search_cap(argparse.Namespace(mode="search", limit=50, pages=3))
+        page_flow.warn_search_cap(argparse.Namespace(mode="listing", limit=50, pages=3))
+    finally:
+        page_flow.log.removeHandler(h)
+    check("--mode search --limit 50 --pages 3 warns, a listing does not",
+          len(seen) == 1 and "10" in seen[0], seen)
+
+    # Playwright: a page that stays throttled is reported as throttled even
+    # with no proxy pool (one block retry), not read as an empty page.
+    with _tf.TemporaryDirectory() as tmp:
+        mod = _load_engine_stubbed("playwright_scraper")
+        argv = sys.argv
+        sys.argv = ["playwright_scraper", "--url", LISTING_URL, "--out",
+                    os.path.join(tmp, "out"), "--retry-delay", "0"]
+        try:
+            args = mod.parse_args()
+        finally:
+            sys.argv = argv
+        mod._snapshot = lambda *a, **k: "local_rate_limited"
+        mod.handle_captcha_if_present = lambda *a, **k: False
+        fake_time = types.ModuleType("time")
+        fake_time.__dict__.update(time.__dict__)
+        waits = []
+        fake_time.sleep = lambda s: waits.append(s)
+        mod.time = fake_time
+        real = page_flow.classify
+        page_flow.classify = lambda *a, **k: "throttled"
+        import logging as _lg2
+        _lg2.disable(_lg2.CRITICAL)
+        try:
+            outcome = mod._fetch_one_page(_FakeSession(), args, None, 1, LISTING_URL)
+        finally:
+            page_flow.classify = real
+            _lg2.disable(_lg2.NOTSET)
+        check("playwright: a page that stays throttled is a failed page, state throttled",
+              outcome.load_failed and outcome.state == "throttled",
+              vars(outcome))
+        equal("playwright: it waited the whole throttle budget",
+              len(waits), page_flow.THROTTLE_WAITS)
+        equal("playwright: its stop_reason is throttled",
+              mod._page_stop_reason(outcome), "throttled")
 
 
 CHECKS = [v for k, v in sorted(globals().items()) if k.startswith("check_")]

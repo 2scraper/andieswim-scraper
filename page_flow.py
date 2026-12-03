@@ -601,6 +601,23 @@ def reconcile_url_flags(args, typed_url: Optional[str]) -> Optional[str]:
     """
     env_url = bool(args.url) and not typed_url
     locale = (args.locale or "").strip().lower() or None
+    if locale and locale != product_parser.DEFAULT_LOCALE \
+            and not product_parser.market_is_well_formed(locale):
+        # Said first: against a URL it used to surface as a market
+        # DISAGREEMENT, which sends the reader hunting for a mismatch that is
+        # really a typo in the market itself.
+        return ("%r is not a market prefix this store publishes. They are "
+                "all spelled `en-xx` with a two-letter country, and the bare "
+                "path is the US store." % (locale,))
+    if args.url and (product_parser.market_from_url(args.url)
+                     == product_parser.DEFAULT_LOCALE):
+        # The US store has NO prefix: `/en-us/...` is a 404 on the store
+        # (measured 2026-11-29: /en-us/ 404, bare 200) while the same page
+        # without it answers. Re-addressed rather than refused, because the
+        # intent is unambiguous and `--locale en-us` already means the same.
+        fixed = product_parser.with_market(args.url, None)
+        log.info("The US store has no /en-us/ prefix; using %s", fixed)
+        args.url = fixed
     if env_url and (args.query or args.category):
         log.info("Ignoring ANDIESWIM_URL from the environment: --query or "
                  "--category on the command line names what to fetch.")
@@ -616,15 +633,34 @@ def reconcile_url_flags(args, typed_url: Optional[str]) -> Optional[str]:
     if args.url and locale:
         in_url = product_parser.locale_from_url(args.url)
         if in_url != locale:
-            return ("--url carries the market %r and --locale says %r. On "
+            said = (("the market %r" % in_url)
+                    if product_parser.market_from_url(args.url)
+                    else "no market prefix (the US store, %r)" % in_url)
+            return ("--url carries %s and --locale says %r. On "
                     "this store a different market is a different price "
                     "list, so one of them would be silently wrong. Pass "
                     "either a URL or --locale, or make them agree."
-                    % (in_url, locale))
+                    % (said, locale))
     if args.url and args.query:
         return ("--url already names what to fetch; --query would have to "
                 "agree with it. Pass either a URL or --query, not both.")
     return None
+
+
+def warn_search_cap(args) -> None:
+    """Say so when --limit / --pages cannot do anything in --mode search.
+
+    Search reads Shopify's predictive endpoint, which returns at most
+    SEARCH_MAX_RESULTS products and has no page 2. `--limit 50 --pages 3`
+    used to return 10 rows with exit 0 and no hint that the flags were inert.
+    """
+    if getattr(args, "mode", None) != "search":
+        return
+    cap = product_parser.SEARCH_MAX_RESULTS
+    if getattr(args, "limit", 0) > cap or getattr(args, "pages", 1) > 1:
+        log.warning("--mode search is capped by Shopify at %d results with no "
+                    "page 2: --limit and --pages have no effect here. For the "
+                    "catalogue, walk a collection with --mode listing.", cap)
 
 
 # ---------------------------------------------------------------------------
