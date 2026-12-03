@@ -49,35 +49,42 @@ and what the run printed.
 
 | Exit | What it means here |
 |---|---|
-| 4 | zero products — the page shape moved, or the category is genuinely empty |
-| 3 | blocked — which on this site would be NEW; see below |
-| 6 | partial — some pages came back and some did not |
+| 3 | blocked: the store (or the edge in front of it) refused; see below |
+| 4 | zero products: a genuinely empty result under the run's documented contract |
+| 5 | nothing gathered and the content was never obtained: a dead proxy, a timeout, a throttle that never cleared, or a collection/product the store does not publish (`unknown_collection` / `unknown_product`) |
+| 6 | partial: some pages came back and some did not, or the market's currency was never read (`currency_unresolved`) |
 
 **Exit 3 is the one worth reporting loudest.** Measured 2026-09-18, this
 store served an ordinary datacenter address on every route with no key, no
-proxy and no User-Agent header at all. If a plain run starts coming back
-blocked, the site has started gating its catalogue and the README's central
-claim needs re-measuring the same day.
+proxy and no User-Agent header at all. Since 2026-11-26, from some addresses,
+Shopify's edge has intermittently answered with a "Verify your browser" page
+instead of the data; that is exit 3 after retries and worth a report with the
+address class you ran from. If a plain run starts coming back blocked every
+time, the site has started gating its catalogue and the README's central claim
+needs re-measuring the same day.
 
 Four things are most likely to break the parser, in the order they would
 actually bite:
 
-1. **The JSON-LD types.** A listing publishes `ItemList` and a product page
-   publishes `ProductGroup`. If either is renamed or dropped, the primary
-   path goes quiet and the tile fallback takes over — which still produces
-   rows, so watch for a `price_source` that suddenly reads `dom` everywhere.
-2. **The tile's `data-tracking-event-payload`.** It is the site's own
-   analytics blob and it carries the columns the JSON-LD does not:
-   `item_available` (the only honest source of `in_stock`), `item_collection`,
-   `item_material_color`, `item_category`. A rename here is the QUIET one —
-   rows still write, with those columns null.
-3. **`start` / `sz`.** The pagination convention, verified against the site's
-   own sort links rather than guessed. If it changes, a multi-page run starts
-   refetching page 1 and the dedupe drop count goes up sharply.
-4. **`class="result-count"`.** The site's own total, and what pages are
-   planned from. The NOUN beside the number is localised ("Results" on en-fi,
-   "Items" on en-us) and the parser deliberately ignores it — if a report says
-   `total_results: null`, check the element name, not the wording.
+1. **The shape of the store's JSON documents.** A listing is
+   `{"products": [...]}`, `/products/{h}.json` is `{"product": {...}}`, and
+   `/products/{h}.js` is a third shape priced in cents. If a key is renamed
+   the run ends with `stop_reason: parser_found_nothing`, never `complete`:
+   the store served products and we turned them into nothing.
+2. **`variants[].available`.** It is the only honest source of `in_stock`,
+   `variants_available` and `variants_total`. `/products/{h}.json` omits it,
+   and then `in_stock` is `null`, not `false`. A rename here is the QUIET
+   break: rows still write, with the stock columns empty or constant.
+3. **`variants[].price_currency` on `/products/{h}.json`.** It is the only
+   place the market's currency is stated (the listing publishes none). If it
+   goes, every priced row has `currency: null` and the run ends `partial`
+   with `stop_reason: currency_unresolved` rather than `complete`.
+4. **`?limit=250&page=N` and the end of a listing.** A page past the end is
+   HTTP 200 with `{"products": []}`, and the run ends on `no_new_products`.
+   If the store starts repeating a page instead of emptying, the dedupe drop
+   count goes up sharply; if `/collections/{handle}.json` stops answering 404
+   for a missing handle, `unknown_collection` can no longer be told from an
+   empty one.
 
 ## Before this repository goes public
 
@@ -90,13 +97,13 @@ repository removes it.
 Then the rest of the presentation, in the order that matters:
 
 1. `python3 smoke_test.py` green, and the canary dispatched at least once.
-   **Both of this repo's real canary jobs run with NO secrets** and are
-   expected to be green — that is not a convenience, it is what keeps the
-   README's central claim honest. Only the third job, which exercises the
-   Scraping Browser path, skips without a secret; dispatch it by hand once
-   and confirm the SKIP branch runs, not just the happy one.
+   **Both jobs of `canary.yml` run with NO secrets** and are expected to be
+   green: that is not a convenience, it is what keeps the README's central
+   claim honest. The Scraping Browser job lives apart, in `canary-cdp.yml`,
+   so its deliberate failure without a secret cannot colour the free badge;
+   dispatch it by hand once with and without the secret.
    Note `workflow_dispatch` requires the workflow to exist on the DEFAULT
-   branch — from a feature branch `gh workflow run` answers
+   branch: from a feature branch `gh workflow run` answers
    `HTTP 404: workflow canary.yml not found on the default branch`, which
    reads like a typo in the filename. Merge first, dispatch second.
 2. The repo description, homepage and topics set. A banned-wording check
@@ -122,13 +129,13 @@ Then the rest of the presentation, in the order that matters:
 file of plain functions with inline HTML/JSON fixtures — no pytest, no
 conftest, no fixtures directory. Copy the nearest existing check and edit it.
 
-Seven properties in this repo exist because they were once absent or were
-measured against expectation, and cost real time. Tests pin all seven, so a PR
+Properties in this repo exist because they were once absent or were
+measured against expectation, and cost real time. Tests pin them, so a PR
 that breaks one will fail rather than silently regress:
 
 - **A product document is not a small listing, and each parser must REFUSE
-  the other's payload.** They are different documents — `{"products": [...]}`
-  against `{"product": {...}}` — and a listing parser handed a product would
+  the other's payload.** They are different documents: `{"products": [...]}`
+  against `{"product": {...}}`. A listing parser handed a product would
   otherwise emit one row whose `position` is 1 and whose page arithmetic was
   invented, so the run would look complete. Both directions raise, on the
   document's own evidence, and `smoke_test.py` pins both.
@@ -139,45 +146,35 @@ that breaks one will fail rather than silently regress:
   reading either as the other is a factor of 100 in every price.
 
 - **Options are not positional.** `option1`/`option2` are Color and Size on
-  622 of 665 products, and the store also ships `Rate`, `Length`,
+  most products (622 of 665 on 2026-09-18), and the store also ships `Rate`, `Length`,
   `Quantity`, `SPF`, `Pack Size`, `Strength` and `Product Size`. Read them by
   the product's own option NAME, or a rate band lands in the size column.
 
-- **`in_stock` comes from the TILE, not from the JSON-LD.**
-  `offers.availability` was `InStock` on **192 of 192** listing rows measured
-  — a template default. The tile's `item_available` was `soldout` on **7 of
-  384**. The canary asserts `in_stock` is not constant-True for exactly this
-  reason: if the tile read breaks, the column silently becomes a lie that
-  looks like good news.
+- **`in_stock` means "any size can be bought", and `null` is not `false`.**
+  On `one-pieces` the column is genuinely mixed: every size available on 74
+  products, some on 129, none on 10 (2026-12-03), so a bare `in_stock: true`
+  hides a product down to its last size; `variants_available` against
+  `variants_total` is the honest pair. `/products/{h}.json` states no
+  availability at all, and a product read from it must not claim to be out of
+  stock. The canary asserts `in_stock` is not a constant, because a broken
+  availability read would otherwise look like good news.
 
-- **A "From €515" range is not a price.** The JSON-LD omits `offers.price`
-  for variant groups (14 of 192 rows) and the DOM renders a minimum instead.
-  It is recorded, with `price_source: "dom_range"`, so a consumer can exclude
-  it. If that ever collapses to `"dom"`, the column starts claiming a group's
-  cheapest variant is the product's price.
+- **Currency is stated by the store, never inferred.** It is read from
+  `price_currency` on a product document and from nothing else; a table
+  mapping `en-gb` to GBP would be a fact this repo invented. When the read
+  fails the rows keep `currency: null` and the run is `partial`
+  (`currency_unresolved`), not `complete`. A client-side geolocation script
+  moves a real browser to another market after load, which is why the read
+  goes through a JSON endpoint that runs no JavaScript.
 
-- **The JSON-LD and the tile can spell one product two ways.** A listing
-  entry's URL said `MB132288M` while its tile said `data-pid="MB132288VG"` —
-  same product, different variant suffix. Joined on the full sku they never
-  meet, and 3 of 71 rows on one live run silently lost `image_url`,
-  `in_stock`, `collection` and `color` while looking fine. The join falls
-  back to the base id, and REFUSES when two tiles share one base rather than
-  guessing between them.
+- **`price` is the MINIMUM across a product's variants.** `price_max` and
+  `price_varies` say when the variants disagree, so a consumer can tell a
+  product with one price from one whose cheapest size is quoted.
 
-- **`--sort` defaults to `price-asc`, not to the site's own default**, and it
-  is a COLUMN rather than only a sidecar field. Measured 2026-09-17: page 1
-  of `/en-fi/writing-instruments` under the site's default ordering and under
-  price-ascending shared **0 of 24** products. The ordering decides WHICH
-  products are in the file, so two runs that differ on it are not comparable
-  and `diff_runs.py` refuses them.
-
-- **The site never says which ordering it APPLIED.** Its `ruleId` and its
-  checked sort radio are both the category's default on every request,
-  whatever was asked for, while the results demonstrably change. The `sort`
-  column therefore records the REQUEST; the default goes in the sidecar under
-  `site_default_sort`. An earlier version read `ruleId` as the applied sort
-  and warned on every page of every run — a check that fires on every healthy
-  run teaches the reader to ignore checks.
+- **There is no `--sort`, and `sort` records the store's own order.** The JSON
+  endpoint ignores `sort_by`, so every row carries `collection-default`.
+  `smoke_test.py` asserts the flag stays absent: an editor re-adding it would
+  report a sort that was never applied.
 
 - **`hcaptcha` is not a block marker.** This store ships Shopify's
   storefront-forms hCaptcha bundle on **every page it serves**, bound to form
@@ -208,8 +205,10 @@ Three things about running this live that are specific to this store:
 
 * **No mode needs a special exit.** All of them answered a plain datacenter
   address on 2026-09-18, so "it worked from my laptop" is reproducible here
-  in a way it is not on some sibling repos. If yours did not, say which exit
-  you used — that is a finding.
+  in a way it is not on some sibling repos. Since 2026-11-26 some addresses
+  intermittently get Shopify's "Verify your browser" page, so say which exit
+  and address class you used, and whether a retry cleared it: that is a
+  finding.
 * **Say which MARKET you ran.** Prices are set per market, not converted, so
   a number without its locale cannot be checked against anything. One
   variant: 112.00 USD, 195.00 CAD, 110.00 GBP, 175.00 AUD, 130.00 EUR,
